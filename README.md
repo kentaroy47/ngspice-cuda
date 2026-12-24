@@ -67,7 +67,23 @@ Key takeaway on **accuracy decomposition** (real 53.8k-node SC-DSM R+C+CC PEX):
 - **No RC reduction approximation**: Commercial post-layout accelerators often rely on RC reduction to trade accuracy for speed (`5.3–18.6 mV` RMS error on integrator & output nodes above). Because `ngspice-cuda` solves the **exact unreduced full-RC matrix in FP64** on the GPU, it runs **`1.72×` faster AND `46–60×` more accurately** than the 8-thread commercial RC-reduced mode — and **`4.43×` faster** than the 8-thread commercial exact full-RC mode.
 - **Zero GPU solver degradation**: The difference between GPU `ngspice-cuda` and CPU `ngspice-47` KLU is **`≤ 9.2 nV`** (`≤ 1.4 nV` RMS). The `0.11 mV` (`0.006%` VDD) difference vs. commercial full-RC SPICE comes purely from upstream `ngspice` vs. commercial-simulator timestep/model evaluation, with zero added error from CUDA FP64.
 
-### 4. Phase 2 Preview: Broadband `.noise` / `.ac` Complex Uniform Batch (`examples/noise_ubatch/`)
+### 4. Anonymized 65 nm CMOS Post-Layout Full-RC PEX (Up to 1.31M Equations / 105× vs. CPU KLU)
+
+To test scaling on a more advanced foundry **65 nm CMOS** BSIM4 process and full-column million-node extracted layouts (all circuit names, foundry PDK details, and commercial EDA tools anonymized; evaluated on **GPU Host 2 [Blackwell 96 GB]** vs. 8-thread CPU baselines on the EPYC server):
+
+| Anonymized 65 nm Circuit (`PEX R+C+CC`) | Matrix Size (`N`, `R / C+CC`, `lu_nnz`) | CPU KLU (`ngspice-47`, 8T) | Commercial SPICE (8T Wall) | GPU `ngspice-cuda` (Blackwell, Exact Full-RC FP64) | **Speedup & Accuracy Highlights** |
+|---|---|---:|---:|---:|---|
+| **SAR ADC Comparator + CDAC Slice**<br>*(Full-3D PEX, 4.5 ns)* | `10.3k`, `12.9k R / 17.1k C`<br>`lu_nnz = 241k` | *aborted at 2.5 ps* | Exact Full-RC: `11.3 s`<br>RCR Mode: `3.03 s` | **`4.45 s` wall**<br>*(`3.65 s` tran, `singular=0`)* | **`2.54×`** vs. Commercial Exact Full-RC.<br>Timing error **`6.1 ps`** vs. Commercial Exact (`6.36–20.4 mV` RMS) — **`4.7×` more accurate** than Commercial RCR (`−28.6 ps`, `94.4 mV` RMS)! |
+| **Multi-Group Capacitive Switch Bank**<br>*(Full-RC PEX, 6.0 ns)* | `23.8k`, `27.0k R / 52.0k C`<br>`lu_nnz = 897k` | `286.3 s` wall<br>*(`283.7 s` tran, Fac 92%)* | Exact Full-RC: `58.8 s`<br>RCR Mode: `13.5 s` | **`11.0–13.2 s` wall**<br>*(`9.39–11.4 s` tran)* | **`25–30×`** vs. CPU KLU, **`4.5–5.3×`** vs. Commercial Exact Full-RC, faster than Commercial RCR.<br>**`0.4–1.3 µV` RMS** vs. raw CPU KLU; **`0.72–2.27 mV` RMS** vs. Commercial Exact |
+| **Dense CIM Array Tile**<br>*(Full-RC PEX, 5.0 ns)* | `26.2k`, `24.3k R / 111.4k C`<br>**`lu_nnz = 3.71M`** | `1,292.2 s` wall<br>*(`1,288.2 s` tran, Fac 98.7%)* | Exact Full-RC: `62.9 s`<br>RCR Mode: `9.03 s` | **`14.57 s` wall**<br>*(`12.26 s` tran)* | **`105.1×` tran (`88.7×` wall)** vs. CPU KLU, **`4.3×`** vs. Commercial Exact Full-RC.<br>**`0.32–1.46 mV` RMS** vs. Commercial Exact — **`13.6×` more accurate** than Commercial RCR (`19.9 mV` RMS)! |
+| **Full-Column 576-Row CIM Array**<br>*(Full-RC PEX, 5.0 ns, 43.2k MOS)* | **`1.31M`**, `1.22M R / 6.08M C`<br>**`lu_nnz = 331.5M`** | *impractical*<br>*(>10 h est.)* | SPICE A (RCR): `855 s` (`14m 15s`)<br>SPICE B (8T): `521 s` (`8m 41s`)<br>Full-Chip Post-Layout (RCR): `368 s` (`6m 08s`) | **`464.0 s` wall (`7m 44s`)**<br>*(`351.9 s` tran, `92.5 s` parse)*<br>**`4.6 GB / 96 GB` VRAM** | **`1.84×`** faster than Commercial SPICE A RCR (which suffered **`18.3 mV` RMS** RCR error!), **`1.12×`** faster than SPICE B (`14.6 GB` RAM), and within **`1.26×`** of flagship Full-Chip Post-Layout RCR while solving the **unreduced 1.31M-eq / 331.5M-LU-nnz** matrix (**`1.00 mV`** final output match, `2.21 mV` RMS, `singular=0`) |
+
+Key engineering insights from 65 nm million-node PEX:
+- **Zero-RCR accuracy on dense coupling arrays**: On tightly coupled capacitive arrays and comparators, standard commercial RCR modes can introduce `18–20 mV` RMS voltage errors or `~29 ps` timing shifts. Solving the exact unreduced parasitic matrix in FP64 on GPU avoids RCR distortion entirely while beating standard commercial exact full-RC by **`2.5×–5.3×`** (and beating 8-thread CPU KLU by up to **`105×`**).
+- **Massive GPU memory headroom**: Even a **1.31M-equation / 331.5M-LU-nnz** unreduced post-layout array consumes only **`4.6 GB` of GPU VRAM** (less than 5% of a 96 GB Blackwell GPU) and `10.3 GB` host RAM.
+- **Why `NGSPICE_CUDSS_RESMIN=1e-3` matters**: Raw extracted DSPF netlists routinely contain micro-ohm metal stubs (`1.7 µΩ`), pushing $G_{\max}/g_{\min} > 10^{17}$ past FP64 machine precision. Automatically clamping sub-m$\Omega$ stubs to `1 mΩ` (matching standard commercial practice while skipping internal behavioral-capacitor `_int1` resistors) stabilizes GPU refactorization across all 65 nm layouts with **`≤ 1.3 µV` RMS** impact vs. raw unclamped CPU KLU.
+
+### 5. Phase 2 Preview: Broadband `.noise` / `.ac` Complex Uniform Batch (`examples/noise_ubatch/`)
 
 Upstream `ngspice-47` cannot run `.noise` with `option klu` and falls back to single-threaded SPARSE 1.3. The standalone `examples/noise_ubatch/bench_cudss_noise_complex.cu` preview solves $F = 200$ complex FP64 frequency points in a single GPU Uniform Batch (forward + `TRANSPOSE` adjoint + GPU PSD reduction):
 
@@ -194,6 +210,9 @@ PRESETS="schematic medium large" NGSPICE_BIN=./install/bin/ngspice ./bench/run_b
     - 15-level DSM **PEX（RC / R+C+CC, 53.8k）**：縮約なしフル RC（8T）比 **`4.43×` 高速**（`74.39 s → 16.79 s`）、積分器出力 `op1/on1` で **RMS `0.114–0.116 mV`（VDD 比 `0.006%`）** の一致。さらに高精度 RC 縮約モード（8T）比でも **`1.72×` 高速かつ積分器・出力ノード精度は `46–60×` 高い**（`0.11–0.34 mV` vs `5.3–18.6 mV`、RC 縮約誤差ゼロのため）。GPU 化による追加誤差は対 CPU KLU で **`≤ 9.2 nV`** であり、対商用ツール `0.11 mV` 差は上流 `ngspice` と商用ツール間の差のみ
     - 11-bit SAR ADC **PEX（RC / R+C+CC, 38.3k, 6 サイクル）**：商用並列 SPICE（8T フル RC）比 **`1.82×` 高速**（`327.8 s → 180.2 s`）、変換 5 サイクル中 **4 サイクルで全 11-bit 完全一致（`0.00 LSB`）**・残り 1 サイクルも `−1 LSB` 以内
   - SKY130 800 MHz Integer-N PLL **PEX（RC / R+C+CC, 34.8k 方程式, 45.8k R + 23.7k C, 低フィルイン `lu_nnz=517k`）**: 512 コア EPYC 対比 **`6.45×` E2E**（200 ns 厳密実測 `257.4 s → 39.9 s`、`max|dV| ≤ 5.0 nV`、14 µs フルロック約 5 時間 → 約 46 分）
+  - **65 nm CMOS 実レイアウト PEX（匿名ファウンドリ・匿名商用ツール対比、Blackwell 96 GB）**:
+    - 密結合 CIM アレイタイル（26.2k 方程式, 111.4k C+CC, `lu_nnz=3.71M`）：CPU KLU（8T, `21m 32s`）比 **`105.1×` tran（`88.7×` wall）**、商用無縮約フル RC（8T）比 **`4.3×` 高速**、かつ出力誤差 **`0.32–1.46 mV` RMS**（商用 RCR モードの `19.9 mV` より **13.6× 高精度**）
+    - フルカラム 576 行 CIM アレイ（**131 万方程式**, 43.2k MOS + 1.22M R + 6.08M C+CC, **`lu_nnz=331.5M`**）：**無縮約フル RC（FP64）のまま `7 分 44 秒`（VRAM わずか `4.6 GB / 96 GB`）で完走**。商用 SPICE A（RCR, `14m 15s`, 誤差 `18.3 mV`）より **`1.84×` 高速かつ高精度**、商用 SPICE B（8T, `8m 41s`）より **`1.12×` 高速**、商用最上位フルチップ専用ポストレイアウト・ソルバ（RCR, `6m 08s`）の **`1.26×` 圏内**かつ終値 **`1.00 mV` 一致**
   - Phase 2 プレビュー（広帯域 `.noise` 複素 Uniform Batch, $F=200$）: **`191×`（初回込）〜 `292×`（定常）**
 
 ---
