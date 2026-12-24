@@ -1,0 +1,39 @@
+BSD 3-Clause License
+
+Copyright (c) 2026 ngspice-cuda contributors.
+All rights reserved.
+
+This repository distributes source patches, build scripts, CUDA helper kernels,
+and standalone synthetic benchmarks under the BSD 3-Clause License, consistent
+with upstream ngspice (https://ngspice.sourceforge.io/).
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions, and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions, and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS",
+WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE.
+
+---
+
+Third-Party Dependencies Notice (Not Redistributed):
+
+- Upstream ngspice source code is downloaded separately from SourceForge and is
+  governed by the ngspice BSD / LGPL licenses (including SuiteSparse KLU).
+- NVIDIA CUDA Toolkit and NVIDIA cuDSS are proprietary libraries owned by
+  NVIDIA Corporation and are NOT bundled or redistributed in this repository.
+  Users must obtain and install CUDA and cuDSS directly from NVIDIA (for
+  example via `pip install nvidia-cudss-cu13` or NVIDIA HPC SDK) under NVIDIA's
+  own EULA and terms of use.

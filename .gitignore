@@ -1,0 +1,14 @@
+build/
+install/
+bench_out/
+*.dat
+*.raw
+*.log
+*.out
+*.err
+*.tar.gz
+*.o
+__pycache__/
+.venv/
+venv*/
+jit_cache/
