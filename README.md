@@ -162,6 +162,7 @@ PRESETS="schematic medium large" NGSPICE_BIN=./install/bin/ngspice ./bench/run_b
 | `NGSPICE_CUDSS_DEVICE` | `0` | CUDA GPU index |
 | `NGSPICE_CUDSS_DET` | `0` | Set `1` for bit-deterministic cuDSS execution |
 | `NGSPICE_CUDSS_IR` | `0` | Optional iterative refinement steps |
+| `NGSPICE_CUDSS_RESMIN` | `1e-3` *(GPU)* / `0` *(CPU)* | Minimum resistance guard in Ohms (supports `1m`, `100u`, `0` to disable) applied in `REStemp` when `N >= MIN_N` on GPU to prevent FP64 condition-number blowup from sub-m$\Omega$ extracted parasitic metal stubs (skips internal behavioral-capacitor `_int1` auxiliary resistors) |
 | `NGSPICE_CUDSS_VERBOSE` | `1` | Print GPU initialization, fill-in, and final solve statistics |
 | `NGSPICE_CUDSS_CHECK_RES` | `0` | Set `1` to compute and print exact `||Ax-b||/||b||` on the first 5 solves |
 | `CUDSS_JIT_CACHE_DIR` | *(unset)* | Optional directory to cache cuDSS kernel JIT compilation across runs |

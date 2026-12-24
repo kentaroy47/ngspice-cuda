@@ -1272,3 +1272,154 @@
      for( ; model!= NULL; model = CAPnextModel(model)) {
          for(here = CAPinstances(model); here != NULL ;
                  here = CAPnextInstance(here)) {
+--- a/src/spicelib/devices/res/restemp.c
++++ b/src/spicelib/devices/res/restemp.c
+@@ -10,6 +10,100 @@
+ #include "resdefs.h"
+ #include "ngspice/sperror.h"
+ 
++#ifdef NGSPICE_CUDSS
++#include <stdlib.h>
++#include <stdio.h>
++#include <string.h>
++#include <math.h>
++#include <ctype.h>
++
++static double
++cudss_parse_resmin_env(const char *s)
++{
++    char *end = NULL;
++    double v = strtod(s, &end);
++    if (end == s || v <= 0.0 || !isfinite(v))
++        return 0.0;
++    while (*end && isspace((unsigned char) *end))
++        end++;
++    if (*end == 'm' || *end == 'M') {
++        if (end[1] && (end[1] == 'e' || end[1] == 'E') &&
++            end[2] && (end[2] == 'g' || end[2] == 'G'))
++            v *= 1e6;
++        else
++            v *= 1e-3;
++    } else if (*end == 'u' || *end == 'U') {
++        v *= 1e-6;
++    } else if (*end == 'n' || *end == 'N') {
++        v *= 1e-9;
++    } else if (*end == 'p' || *end == 'P') {
++        v *= 1e-12;
++    } else if (*end == 'k' || *end == 'K') {
++        v *= 1e3;
++    }
++    return v;
++}
++
++static double
++cudss_effective_resmin(CKTcircuit *ckt, int *out_verbose)
++{
++    const char *v_env = getenv("NGSPICE_CUDSS_VERBOSE");
++    const char *r_env = getenv("NGSPICE_CUDSS_RESMIN");
++    const char *en_env;
++    const char *mn_env;
++    int cudss_on;
++    int min_n = 5000;
++    int mat_n = 0;
++
++    *out_verbose = (v_env && v_env[0] != '\0') ? (atoi(v_env) != 0) : 1;
++
++    if (r_env && r_env[0] != '\0') {
++        /* Explicit user override (works in both GPU and CPU modes; 0 disables) */
++        return cudss_parse_resmin_env(r_env);
++    }
++
++    /* Auto-default: active only when GPU cuDSS is enabled and N >= MIN_N */
++    en_env = getenv("NGSPICE_CUDSS");
++    cudss_on = (en_env && en_env[0] != '\0') ? (atoi(en_env) != 0) : 1;
++    if (!cudss_on)
++        return 0.0;
++
++    mn_env = getenv("NGSPICE_CUDSS_MIN_N");
++    if (mn_env && mn_env[0] != '\0')
++        min_n = atoi(mn_env);
++
++#ifdef KLU
++    if (ckt && ckt->CKTmatrix && ckt->CKTmatrix->CKTkluMODE &&
++        ckt->CKTmatrix->SMPkluMatrix)
++        mat_n = (int) ckt->CKTmatrix->SMPkluMatrix->KLUmatrixN;
++#else
++    NG_IGNORE(ckt);
++#endif
++
++    if (mat_n >= min_n)
++        return 1e-3; /* 1 mOhm default: guards FP64 conditioning on extracted metal stubs */
++    return 0.0;
++}
++
++static int
++cudss_is_behav_cap_aux_res(CKTcircuit *ckt, const RESinstance *here)
++{
++    /* Never clamp ngspice inpcom.c synthetic 1e-9 Ohm auxiliary resistor used to
++     * implement voltage-dependent capacitors C(V) (paired with G = 1e9):
++     *   r<Cname> <Cname>_int1 0 1e-9
++     * Clamping it would scale effective C(V) by resmin / 1e-9. */
++    if (ckt && here->RESnegNode == 0 && here->RESposNode != 0) {
++        const char *nname = CKTnodName(ckt, here->RESposNode);
++        if (nname) {
++            size_t len = strlen(nname);
++            if (len > 5 && strcmp(nname + len - 5, "_int1") == 0)
++                return 1;
++        }
++    }
++    return 0;
++}
++#endif
++
+ int
+ REStemp(GENmodel *inModel, CKTcircuit *ckt)
+ /* perform the temperature update to the resistors
+@@ -21,6 +115,13 @@
+ {
+     RESmodel *model =  (RESmodel *)inModel;
+     RESinstance *here;
++#ifdef NGSPICE_CUDSS
++    int resmin_verbose = 1;
++    double resmin = cudss_effective_resmin(ckt, &resmin_verbose);
++    double max_conduct = (resmin > 0.0) ? (1.0 / resmin) : 0.0;
++    size_t n_clamped = 0;
++    double r_min_seen = 1e300;
++#endif
+ 
+ 
+     /*  loop through all the resistor models */
+@@ -49,9 +150,33 @@
+             }
+ 
+             RESupdate_conduct(here, TRUE);
++#ifdef NGSPICE_CUDSS
++            if (max_conduct > 0.0 && !cudss_is_behav_cap_aux_res(ckt, here)) {
++                double g = here->RESconduct;
++                if (fabs(g) > max_conduct) {
++                    double r_eff = 1.0 / fabs(g);
++                    if (r_eff < r_min_seen)
++                        r_min_seen = r_eff;
++                    here->RESconduct = (g >= 0.0) ? max_conduct : -max_conduct;
++                    n_clamped++;
++                }
++                if (fabs(here->RESacConduct) > max_conduct) {
++                    here->RESacConduct = (here->RESacConduct >= 0.0) ? max_conduct : -max_conduct;
++                }
++            }
++#endif
+         }
+     }
+ 
++#ifdef NGSPICE_CUDSS
++    if (n_clamped > 0 && resmin_verbose) {
++        fprintf(stderr,
++                "[ngspice-cuDSS] RESMIN guard: clamped %zu resistor%s < %.3g Ohm "
++                "(min seen: %.3g Ohm) to %.3g Ohm (set NGSPICE_CUDSS_RESMIN=0 to disable)\n",
++                n_clamped, (n_clamped == 1) ? "" : "s", resmin, r_min_seen, resmin);
++    }
++#endif
++
+     return OK;
+ }
+ 

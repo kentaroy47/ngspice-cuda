@@ -17,6 +17,7 @@
  *   NGSPICE_CUDSS_ALG=default|amd|nd  Reordering algorithm (default: default [ND])
  *   NGSPICE_CUDSS_IR=<int>        Iterative refinement steps (default: 0)
  *   NGSPICE_CUDSS_STATIC_EPS=1|0  Static pivot epsilon 1e-15 (default: 1)
+ *   NGSPICE_CUDSS_RESMIN=<ohm>    Min resistor guard for extracted metal stubs (default: 1e-3 when GPU active, 0=off)
  *   NGSPICE_CUDSS_VERBOSE=1|0     Print init & summary stats (default: 1)
  *   NGSPICE_CUDSS_JIT_CACHE=<p>   Optional cuDSS JIT cache directory
  */
