@@ -46,9 +46,12 @@ Every circuit below is explicitly labeled by extraction level (**Pre-layout Sche
 | **11-bit SAR ADC — PEX (R+C+CC)** *(200 ns signoff, `reltol=1e-4`, 15k iters)* | `38,339`, `191k` | `~1,207 s` *(iter-scaled)* | **`41.03 s`** *(v1 `90.55 s`)* | **`~29.4×` E2E** | **0 LSB** (`951 == 951`), `dv` edge `Δ = 7.4 ps` |
 | **3rd-Order 15-Level DSM — PEX (R+C+CC)** *(10 ps exact vs 512C EPYC, 116 iters)* | `53,831`, `780k`<br>*(135k R + 149k C)* | `48.14 s` *(512C EPYC)*<br>*(OP+Tran `191.8 s`)* | **`1.52 s`**<br>*(OP+Tran `6.13 s`)* | **`31.7×` E2E**<br>*(`47.8×` Fac+Slv)* | **`max\|dV\| ≤ 7.8 × 10⁻¹⁹ V`**, `singular = 0` |
 | **3rd-Order 15-Level DSM — PEX (R+C+CC)** *(10 ns, 1,342 iters)* | `53,831`, `780k` | `~557 s` *(512C iter-scaled)* | **`16.79 s`** *(v1 `45.61 s`)* | **`~33.2×` E2E** | `max\|dV\| ≤ 0.99 nV` (v1 vs T1), `singular = 0` |
+| **800 MHz Integer-N PLL — PEX (R+C+CC)** *(200 ns exact vs 512C EPYC, 20,874 iters)* | `34,756`, `166k`<br>*(45.8k R + 23.7k C, low-fill `lu_nnz=517k`)* | `257.43 s` *(512C EPYC)*<br>*(Fac 42%, Load 36%)* | **`39.89 s`**<br>*(Load `16.3 s`, Fac+Slv `21.7 s`)* | **`6.45×` E2E**<br>*(`14 µs` lock: ~5 h → ~46 min)* | **`max\|dV\| ≤ 5.0 nV`**, `OUT RMS = 0.58 nV`, `singular = 0` |
 | **11-bit SAR ADC — PEX (C-only)** *(200 ns, `reltol=1e-3` / `1e-4`)* | `11,135`, `75k` | `27.28 s` / `79.28 s` | **`12.06 s`** *(T1)* / `48.04 s` *(v1)* | **`2.26×`** / `1.65×` | **0 LSB** (`964 == 964`), `RMS = 62.7 µV` |
 | **3rd-Order 1-bit SC-DSM — Pre-layout Schematic** *(563 cycles = 92 µs, forced GPU)* | `977`, `6.6k` | **`162.0 s`** | `288.2 s` *(forced `MIN_N=1`)* | **`0.56×`** *(stays on CPU by default)* | **833,949 iters `singular=0`**, `idda` 6-digit match, 289 cycles bit-exact, **`\|ΔENOB\| = 0.01–0.15 bit`** |
 | **3rd-Order 15-Level SC-DSM — Pre-layout Schematic** *(1.0 µs)* | `12,308`, `85k` | `147.8 s` *(Load 51%)* | `141.3 s` | `1.05×` *(Load-bound)* | 46,407 iters `singular=0`, all 15 bits `max\|dV\| = 30.1 nV` |
+
+> **Why speedup scales from `6.5×` to `69×` across RC-PEX circuits**: The GPU advantage is governed by sparse LU fill-in (`lu_nnz`). A tree-like low-fill layout (800 MHz PLL RC-PEX, `lu_nnz = 517k`, CPU Factor = 42%) achieves **`6.5×` E2E** (boosted across Factor, GPU RC Load, and OpenMP Trunc/ConvTest), whereas denser RC+CC meshes (`lu_nnz = 1.48M–7.00M`, CPU Factor = 91%–96%) scale to **`30×–69×` E2E**.
 
 ### 3. Phase 2 Preview: Broadband `.noise` / `.ac` Complex Uniform Batch (`examples/noise_ubatch/`)
 
@@ -173,6 +176,7 @@ PRESETS="schematic medium large" NGSPICE_BIN=./install/bin/ngspice ./bench/run_b
   - PDK 不要ベンチ（`medium` 14k / `large` 35.6k R+C+CC）: **`27.8×` E2E**（`97.1 s → 3.50 s`）/ **`69.3×` E2E**（`729.3 s → 10.52 s`、`worst RMS = 66 nV`）
   - SKY130 11-bit SAR ADC **PEX（RC / R+C+CC, 38k 方程式）**: **約 `30×` E2E**（11-bit コード `0 LSB` 完全一致）
   - SKY130 15-level DSM **PEX（RC / R+C+CC, 53.8k 方程式, 135k R + 149k C）**: 512 コア EPYC CPU KLU 対比 **`31.7×` E2E（10 ps 厳密実測、`max|dV| ≤ 7.8e-19 V`）〜 約 `33×`（10 ns = `16.79 s`）**
+  - SKY130 800 MHz Integer-N PLL **PEX（RC / R+C+CC, 34.8k 方程式, 45.8k R + 23.7k C, 低フィルイン `lu_nnz=517k`）**: 512 コア EPYC 対比 **`6.45×` E2E**（200 ns 厳密実測 `257.4 s → 39.9 s`、`max|dV| ≤ 5.0 nV`、14 µs フルロック約 5 時間 → 約 46 分）
   - Phase 2 プレビュー（広帯域 `.noise` 複素 Uniform Batch, $F=200$）: **`191×`（初回込）〜 `292×`（定常）**
 
 ---
