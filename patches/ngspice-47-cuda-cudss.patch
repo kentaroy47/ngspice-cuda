@@ -1274,7 +1274,7 @@
                  here = CAPnextInstance(here)) {
 --- a/src/spicelib/devices/res/restemp.c
 +++ b/src/spicelib/devices/res/restemp.c
-@@ -10,6 +10,100 @@
+@@ -10,6 +10,113 @@
  #include "resdefs.h"
  #include "ngspice/sperror.h"
  
@@ -1284,6 +1284,19 @@
 +#include <string.h>
 +#include <math.h>
 +#include <ctype.h>
++#include <cuda_runtime_api.h>
++
++static int
++cudss_has_cuda_gpu(void)
++{
++    static int cached = -1;
++    if (cached < 0) {
++        int dev_cnt = 0;
++        cudaError_t ce = cudaGetDeviceCount(&dev_cnt);
++        cached = (ce == cudaSuccess && dev_cnt > 0) ? 1 : 0;
++    }
++    return cached;
++}
 +
 +static double
 +cudss_parse_resmin_env(const char *s)
@@ -1330,10 +1343,10 @@
 +        return cudss_parse_resmin_env(r_env);
 +    }
 +
-+    /* Auto-default: active only when GPU cuDSS is enabled and N >= MIN_N */
++    /* Auto-default: active only when GPU cuDSS is enabled, a CUDA GPU is present, and N >= MIN_N */
 +    en_env = getenv("NGSPICE_CUDSS");
 +    cudss_on = (en_env && en_env[0] != '\0') ? (atoi(en_env) != 0) : 1;
-+    if (!cudss_on)
++    if (!cudss_on || !cudss_has_cuda_gpu())
 +        return 0.0;
 +
 +    mn_env = getenv("NGSPICE_CUDSS_MIN_N");
@@ -1375,7 +1388,7 @@
  int
  REStemp(GENmodel *inModel, CKTcircuit *ckt)
  /* perform the temperature update to the resistors
-@@ -21,6 +115,13 @@
+@@ -21,6 +128,13 @@
  {
      RESmodel *model =  (RESmodel *)inModel;
      RESinstance *here;
@@ -1389,7 +1402,7 @@
  
  
      /*  loop through all the resistor models */
-@@ -49,9 +150,33 @@
+@@ -49,9 +163,33 @@
              }
  
              RESupdate_conduct(here, TRUE);
