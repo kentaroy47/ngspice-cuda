@@ -6,7 +6,7 @@
 
 `ngspice-cuda` is a drop-in CUDA sparse direct solver backend and host-overhead optimization patchset for mainline [ngspice-47](https://ngspice.sourceforge.io/). It preserves `ngspice`'s exact analytical compact model equations (`BSIM4`, `OSDI`, `XSPICE`) without model approximation, while offloading sparse LU factorization and linear passive `R`/`C` matrix assembly of large post-layout parasitic networks to NVIDIA GPUs in IEEE-754 **FP64** precision alongside OpenMP-parallelized `BSIM4` convergence and truncation checks.
 
-> **v0.2 Analysis Scope**: GPU acceleration applies to **`.op` and `.tran`** analyses with `.option klu`. `.ac` currently falls back to CPU KLU, and `.noise` uses upstream CPU SPARSE 1.3 (see Section 5 for the Phase 2 `.noise` GPU prototype).
+> **v0.3 Highlights**: Adds **Tier L0** (GPU-resident linear capacitor RHS & `CAPtrunc`, lock-free parallel CSR MOS gather, overlapped GPU linear-RC pre-assembly, native `C(V)` polynomial capacitor lowering, OpenMP `ASRC`), **Tier L1-B2** (8-wide AVX-512 FP64 SoA `BSIM4v5` engine with inline `exp`/`log` and zero `libmvec` dependency — `3.2×–4.1×` faster MOS load with `0` mismatches), and **Tier L2-A** (optional GPU exact-residual Adaptive Chord-Newton + `CUDSS_PIVOT_NONE`). GPU acceleration applies to **`.op` and `.tran`** analyses with `.option klu`. `.ac` currently falls back to CPU KLU, and `.noise` uses upstream CPU SPARSE 1.3 (see Section 5 for the Phase 2 `.noise` GPU prototype).
 
 ---
 
@@ -66,6 +66,20 @@ To check practical accuracy and runtime beyond CPU `ngspice`, we also ran two re
 | **3rd-Order 15-Level SC-DSM + DWA** *(`N = 53,831`, 135k R + 149k C, 10 ns, `reltol=1e-4`)* | `74.39 s` *(tran)* | `28.94 s` *(tran)* | **`16.79 s`** *(Ada)* / **`19.58 s`** *(BW)* | **`4.43×`** |
 | **11-bit SAR ADC** *(`N = 38,339`, 35.2k R + 10.7k C, 1 init + 5 conv cycles, `reltol=3e-4`)* | `327.8 s` *(`54.6 s/cyc`)* | — | **`180.2 s`** *(`30.0 s/cyc`)* | **`1.82×`** |
 
+#### Long-Duration Coherent ADC FFT Verification (SKY130 11-bit SAR ADC Full R+C+CC PEX, `N = 38,339`)
+
+- **1,024-Point Continuous Coherent FFT (`1,025` cycles = `200.20 µs`, `KBIN = 29`, `fin = 145.000 kHz`, `method=gear`, 1× RTX 6000 Ada, unmodified netlist)**: Completed in **`30,437 s` (`8.45 h`, `9.46M` Newton iters, `singular = 0`)** vs. `~18.7 days` projected CPU KLU (`~53×`), achieving **`ENOB = 9.018 bit`** (`SNDR = 56.06 dB`, `SFDR = 70.76 dB`, calibrated bit-weight reconstruction; `ΔENOB = −0.029 bit` vs. `9.047 bit` signoff reference).
+- **256-Point Coherent FFT Showdown (`257` cycles = `50.20 µs`, `KBIN = 7`, `fin = 140.000 kHz`, `method=gear`, `reltol=3e-4, vntol=1e-6, abstol=1e-13`) vs. 16-Thread Commercial Parallel SPICE (EPYC 16T)**:
+
+| Configuration | Hardware | Netlist / Solver Mode | Wall Time | Speedup (vs. 16T High-Perf / 16T Std) | Reconstructed ENOB (`SNDR` / `SFDR`) | Cycle-by-Cycle Agreement vs. 16T High-Perf Golden (256 cyc) |
+|---|---|---|---:|---:|---|---|
+| **Commercial Parallel SPICE (16T Std)** | EPYC 16T | Unmodified `N = 38,339` / `gear` | `11,262.4 s` (`187.7 min`) | `0.24×` / `1.00×` | `8.148 bit` (`50.82` / `63.16 dB`) | `88/256` exact, `202/256` ≤ 1 LSB, `RMS = 1.66 LSB` |
+| **Commercial Parallel SPICE (16T High-Perf, Golden)** | EPYC 16T | Unmodified `N = 38,339` / `gear` | **`2,695.1 s` (`44.92 min`)** | **`1.00×`** / `4.18×` | **`9.077 bit`** (`56.41` / `68.31 dB`) | Golden reference |
+| **`ngspice-cuda` v0.3 (Unmodified Exact Newton)** | 3× Blackwell (`Host 2`) | **100% Unmodified `N = 38,339` / `gear` (`CHORD=0`)** | **`2,127.2 s` (`35.45 min`)** | **`1.27×`** / **`5.29×`** | **`8.961 bit`** (`55.71` / `66.76 dB`) | **`179/256` exact, `255/256` (`99.6%`) ≤ 1 LSB, `RMS = 0.58 LSB`, `singular = 0`** |
+| **`ngspice-cuda` v0.3 (Exact Short-R + TICER + Chord)** | 2× RTX 6000 Ada (`Host 1`) | Passive `≤1 Ω` + `≤0.5 ps` TICER (`N = 26,348`, `ΔC = -1.1e-14`) / `gear` (`CHORD=1`) | **`1,414.8 s` (`23.58 min`)** | **`1.91×`** / **`7.96×`** | **`9.214 bit`** (`57.24` / `69.06 dB`) | **`169/256` exact, `253/256` (`98.8%`) ≤ 1 LSB, `RMS = 0.79 LSB`, `singular = 0`** |
+
+*(Note: `method=gear` is essential for switched-capacitor ADC PEX — `method=trap` introduced `−0.35 bit` ringing error even with identical tolerances, whereas `method=gear` matched the 16-thread commercial golden to within `±1 LSB` on `99.6%` of cycles.)*
+
 Accuracy observations vs. the 8-thread Commercial Exact Full-RC golden reference:
 - **15-Level SC-DSM**: `ngspice-cuda` agrees within **`0.114–0.116 mV` RMS** (`0.006%` VDD) on integrator nodes `op1/on1` and **`0.27–0.34 mV` RMS** on digital outputs `b0..b14` (compared to `5.26–18.6 mV` RMS under commercial RC reduction). Because GPU `ngspice-cuda` matches CPU `ngspice-47` KLU within **`≤ 9.2 nV`**, the `0.11 mV` delta reflects upstream `ngspice` vs. commercial timestep/model differences with zero GPU solver degradation.
 - **11-bit SAR ADC**: 4 of 5 conversion cycles are bit-for-bit identical (`0.00 LSB`) across all 11 bits; the remaining cycle is within `−1 LSB`.
@@ -112,12 +126,15 @@ Upstream `ngspice-47` cannot run `.noise` with `.option klu` and falls back to s
     • Pre-stamp constant linear R+rshunt (d_Ax_Gconst) & C (d_Ax_Clin) onto GPU once
 
   [Per Newton-Raphson Transient Iteration]
-    • CPU (OpenMP 4–8T): Evaluate nonlinear devices (BSIM4/OSDI) & flat SoA CAP RHS only
-    • H2D Transfer     : Compact nonlinear delta ONLY (~1.4%–26% of nnz, pinned memory)
-    • GPU Kernel       : d_Ax = d_Ax_Gconst + ag0 * d_Ax_Clin + delta_NL (+ gmin)
-    • Fused Async      : cuDSS REFACTORIZATION ──▶ H2D(b) ──▶ SOLVE ──▶ D2H(x)
+    • GPU Overlap      : Pre-assemble d_Ax_Gconst + ag0 * d_Ax_Clin concurrently with CPU load
+    • CPU (OpenMP 4–8T): Evaluate nonlinear devices via 8-wide AVX-512 FP64 SoA BSIM4v5 (L1-B2)
+                         + lock-free parallel CSR MOS gather directly into pinned h_Ax_NL (L0-B)
+    • GPU Linear Caps  : Compute linear-cap RHS & CAPtrunc 100% on GPU (L0-A, zero CPU cap loop)
+    • H2D Transfer     : Compact nonlinear delta ONLY (~1.4%–34% of nnz, pinned memory)
+    • GPU Solve Path   : Fused async cuDSS REFACTORIZATION (or optional L2-A GPU Chord-Newton
+                         exact-residual SpMV skip) ──▶ H2D(b) + d_b_C ──▶ SOLVE ──▶ D2H(x)
                          (single cudaStreamSynchronize per NR iteration, auto-heal NaN guard)
-    • CPU (OpenMP)     : Parallel BSIM4/BSIM4v5 ConvTest & Trunc + flat CAP Trunc
+    • CPU (OpenMP)     : Parallel BSIM4/BSIM4v5 ConvTest & Trunc
 ```
 
 Key design choices validated by profiling:
@@ -191,6 +208,11 @@ OMP_NUM_THREADS=8 PRESETS="schematic medium large" NGSPICE_BIN=./install/bin/ngs
 | `NGSPICE_CUDSS_RESMIN` | `1e-3` *(GPU)* / `0` *(CPU)* | Minimum resistance guard in Ohms (accepts `1m`, `100u`, `0` to disable) applied in `REStemp` only when a CUDA GPU is present and `N >= MIN_N` to prevent FP64 condition-number blowup from sub-mΩ extracted metal stubs (skips internal `_int1` behavioral-capacitor resistors). Set `0` or `1e-5` for PDN IR-drop meshes, sub-mΩ current-sense shunts, or high-Q inductor series resistors |
 | `NGSPICE_CUDSS_VERBOSE` | `1` | Print GPU initialization, fill-in, RESMIN guard, and final solve statistics |
 | `NGSPICE_CUDSS_CHECK_RES` | `0` | Set `1` to compute and print exact `||Ax-b||/||b||` on the first 5 solves |
+| `NGSPICE_CUDSS_T1_GPUCAP` | `1` | Enable Tier L0-A GPU-resident linear capacitor RHS and `CAPtrunc` (`0` for CPU flat-SoA CAP) |
+| `NGSPICE_BSIM4_SIMD8` | `1` | Enable Tier L1-B2 8-wide AVX-512 FP64 SoA `BSIM4v5` engine on AVX-512F hosts (`0` for scalar OMP; set `NGSPICE_BSIM4_SIMD8_VERIFY=1` to diff against scalar) |
+| `NGSPICE_CUDSS_PIVOT_TYPE` | `0` | cuDSS pivot mode: `0` = default partial pivoting, `1` = `CUDSS_PIVOT_NONE` (~14% faster refactor on well-conditioned RC-PEX matrices) |
+| `NGSPICE_CUDSS_CHORD` | `0` | Tier L2-A GPU exact-residual Adaptive Chord-Newton (`0` = exact Newton, `1` = skip redundant refactors during `MODEINITFLOAT`, `2` = also `MODEINITPRED`; tune drift threshold via `NGSPICE_CUDSS_CHORD_JTOL`, e.g. `0.35`) |
+| `NGSPICE_CUDSS_PROFILE` | `0` | Set `1` to collect per-stage CUDA event timings (`asm`, `refac`, `H2Db`, `solve`) |
 | `NGSPICE_CUDSS_JIT_CACHE` | *(unset)* | Optional directory to cache cuDSS kernel JIT compilation across runs |
 
 ---
@@ -198,8 +220,9 @@ OMP_NUM_THREADS=8 PRESETS="schematic medium large" NGSPICE_BIN=./install/bin/ngs
 ## Repository Layout
 
 - `patches/ngspice-47-cuda-cudss.patch` — Unified diff against upstream `ngspice-47`
-- `src/cudss_klu_hook.h` — Zero-copy cuDSS KLU hook, Tier-1 template upload, async fused solve, and singular DC-OP auto-heal
-- `src/cudss_t1_kernels.cu` — CUDA kernels for GPU `Gconst + ag0 * Clin + delta_NL` matrix assembly
+- `src/cudss_klu_hook.h` — Zero-copy cuDSS KLU hook, Tier-1/L0 GPU templates & linear-cap engine, L2-A GPU Chord-Newton, async fused solve, and singular DC-OP auto-heal
+- `src/cudss_t1_kernels.cu` — CUDA kernels for GPU `Gconst + ag0 * Clin + delta_NL` assembly, GPU linear-cap RHS/`CAPtrunc`, and zero-atomic Chord-Newton residual correction
+- `src/b4v5_simd8.cpp` — Tier L1-B2 8-wide AVX-512 FP64 SoA `BSIM4v5` engine with inline FP64 `exp`/`log` (zero `libmvec` dependency; automatic scalar fallback on non-AVX-512 hosts)
 - `scripts/build_ngspice_cuda.sh` — One-command download, patch, and build script
 - `bench/` — PDK-free synthetic RC-PEX netlist generator (`gen_pex_bench.py`), waveform verifier (`verify_waveforms.py`), and benchmark runner (`run_bench.sh`)
 - `examples/noise_ubatch/` — Standalone Phase 2 Complex Uniform-Batch `.noise` / `.ac` adjoint GPU prototype

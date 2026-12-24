@@ -109,6 +109,20 @@ cd "$BUILD_ROOT/build_obj"
   LDFLAGS="-L$BUILD_ROOT/cudss_link -L$CUDSS_ROOT/lib -L$CUDA_HOME/lib64 -Wl,-rpath,$CUDSS_ROOT/lib -Wl,-rpath,$CUDA_HOME/lib64" \
   LIBS="$EXTRA_LIBS -lcudss -lcudart -lstdc++"
 
+if [ -f "$REPO_ROOT/src/b4v5_simd8.cpp" ]; then
+  SIMD_FLAGS="-O3 -std=c++14 -march=native -fopenmp -fPIC"
+  if grep -qw avx512f /proc/cpuinfo 2>/dev/null; then
+    SIMD_FLAGS="$SIMD_FLAGS -mavx512f -mavx512dq -mfma"
+  fi
+  echo "Compiling Tier L1-B2 BSIM4v5 SIMD8 engine ($SIMD_FLAGS)..."
+  g++ $SIMD_FLAGS -DHAVE_CONFIG_H -DUSE_OMP -DKLU -DNGSPICE_CUDSS \
+    -I"$BUILD_ROOT/build_obj/src/include" \
+    -I"$BUILD_ROOT/ngspice-${NGSPICE_VER}/src/include" \
+    -I"$BUILD_ROOT/ngspice-${NGSPICE_VER}/src/spicelib/devices/bsim4v5" \
+    -c "$REPO_ROOT/src/b4v5_simd8.cpp" -o "$BUILD_ROOT/b4v5_simd8.o"
+  ar rcs "$BUILD_ROOT/cudss_link/libcudss_t1_kern.a" "$BUILD_ROOT/b4v5_simd8.o"
+fi
+
 make -j"$JOBS"
 make install
 
