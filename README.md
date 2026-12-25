@@ -6,7 +6,7 @@
 
 `ngspice-cuda` is a drop-in CUDA sparse direct solver backend and host-overhead optimization patchset for mainline [ngspice-47](https://ngspice.sourceforge.io/). It preserves `ngspice`'s exact analytical compact model equations (`BSIM4`, `OSDI`, `XSPICE`) without model approximation, while offloading sparse LU factorization and linear passive `R`/`C` matrix assembly of large post-layout parasitic networks to NVIDIA GPUs in IEEE-754 **FP64** precision alongside OpenMP-parallelized `BSIM4` convergence and truncation checks.
 
-> **v0.3 Highlights**: Adds **Tier L0** (GPU-resident linear capacitor RHS & `CAPtrunc`, lock-free parallel CSR MOS gather, overlapped GPU linear-RC pre-assembly, native `C(V)` polynomial capacitor lowering, OpenMP `ASRC`), **Tier L1-B2** (8-wide AVX-512 FP64 SoA `BSIM4v5` engine with inline `exp`/`log` and zero `libmvec` dependency — `3.2×–4.1×` faster MOS load with `0` mismatches), and **Tier L2-A** (optional GPU exact-residual Adaptive Chord-Newton + `CUDSS_PIVOT_NONE`). GPU acceleration applies to **`.op` and `.tran`** analyses with `.option klu`. `.ac` currently falls back to CPU KLU, and `.noise` uses upstream CPU SPARSE 1.3 (see Section 5 for the Phase 2 `.noise` GPU prototype).
+> **v0.4 Highlights**: Builds on v0.3's Tier L0 (GPU-resident linear caps, lock-free CSR MOS gather, GPU RC overlap, native `C(V)` polycap, OpenMP `ASRC`) and Tier L1-B2 (pure `AVX512F+FMA` 8-wide FP64 `BSIM4v5` SIMD8) with **four opt-in algorithmic accelerators** — Fixed-Point LTE (`NGSPICE_CUDSS_SMART_LTE=1`, cutting timestep rejections by ~55%), variable-step Lagrange Gear-2 voltage predictor (`NGSPICE_CUDSS_GEAR_PRED=1`), SPICE-relative GPU KCL-residual-gated Chord-Newton (`NGSPICE_CUDSS_CHORD=1|2`), and a path-bounded passive RCR reducer (`bench/rcr_reduce.py`, `10⁻¹⁴` charge conservation) — plus automatic exact `C == 0` stripping, multi-run/temp-sweep cache-generation safety, and verified stock non-CUDA build compatibility. Default `NGSPICE_CUDSS=1` remains a 100% drop-in exact replacement for CPU KLU, while the v0.4 opt-in profile beats 16-thread Commercial High-Perf Parallel SPICE on a **single GPU with zero chunking** across two independent SKY130 11-bit SAR ADC PEX designs (`40.19 min` vs. `44.92 min`, `256/256` ≤ 1 LSB; and on a high-linearity **10.3-bit / 63.8 dB** design: **`58.39 min` unmodified [`1.80×`] / `41.87 min` RCR [`2.51×`] vs. `104.94 min`**, **`249/256` [97.3%] exact 0-LSB**, **`256/256` [100%] ≤ 1 LSB**). GPU acceleration applies to **`.op` and `.tran`** with `.option klu`; `.ac` falls back to CPU KLU and `.noise` uses upstream CPU SPARSE 1.3 (see Section 5 for the standalone `.noise` GPU prototype).
 
 ---
 
@@ -25,7 +25,7 @@
 
 Hardware used for the measurements below:
 - **Host 1 (Ada)**: Intel Xeon w5-3535X (20C) + NVIDIA RTX 6000 Ada 48 GB (`sm_89`), CUDA 13.4, `cuDSS 1.0.0.35` (`OMP_NUM_THREADS=8` for `BSIM4` OpenMP evaluation)
-- **Host 2 (Blackwell)**: Intel Xeon 6511P (16C) + NVIDIA RTX PRO 6000 Blackwell 96 GB (`sm_120`), CUDA 13.5, `cuDSS 1.0.0.35` (`OMP_NUM_THREADS=8` or `4`)
+- **Host 2 (Blackwell)**: Intel Xeon 6511P (16C) + NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition 96 GB (300 W, `sm_120`), CUDA 13.5, `cuDSS 1.0.0.35` (`OMP_NUM_THREADS=8` or `4`)
 - **CPU Reference Server (EPYC)**: High-core AMD EPYC server running `ngspice-47` with `OMP_NUM_THREADS=8` for `BSIM4` OpenMP evaluation (note: upstream KLU sparse LU factorization is strictly **single-threaded [1T]**)
 
 ### 1. Reproducible PDK-Free RC-PEX Benchmarks (`bench/run_bench.sh`)
@@ -36,7 +36,7 @@ Generated on the fly with built-in `BSIM4` (`level=54`) models and multi-layer p
 |---|---|---:|---:|---:|---:|---|
 | **`schematic`** *(Pre-layout, R=0)* | `839`, `5.3k` | `4.4k → 7.3k` | **`1.12 s`** / `1.05 s` | `1.84 s` / `1.78 s` *(forced `MIN_N=1`)* | **`0.61×` / `0.59×`** *(CPU by default)* | `worst RMS ≤ 0.42 mV` (`PASS`) |
 | **`medium`** *(PEX R+C+CC)* | `14,119`, `101k` | `1.62M → 1.49M` | `97.13 s` / `102.14 s` | **`3.50 s`** / **`4.35 s`** | **`27.8×` / `23.5×`** | `worst RMS = 26–51 µV` (`PASS`) |
-| **`large`** *(PEX R+C+CC)* | `35,575`, `265k` | `7.00M → 6.51M` | `729.32 s` / `758.78 s` | **`10.52 s`** / **`12.02 s`** *(H2D `0.5%`)* | **`69.3×` / `63.2×`** | `worst RMS = 66 nV` / **`5.95 nV`** (`PASS`, `singular=0`) |
+| **`large`** *(PEX R+C+CC)* | `35,575`, `265k` | `7.00M → 6.51M` | `729.32 s` / `757.91 s` | **`10.52 s`** *(Ada)* / **`12.17 s`** *(BW default)* / **`9.43 s`** *(BW `SMART_LTE+GEAR_PRED`)* | **`69.3×`** / **`62.3×`** *(BW **`80.4×`** opt-in)* | `worst RMS ≤ 0.55 mV` (`PASS`, `singular=0`) |
 
 ### 2. Real Post-Layout Mixed-Signal Circuits (Open-Source SKY130 130 nm)
 
@@ -66,19 +66,33 @@ To check practical accuracy and runtime beyond CPU `ngspice`, we also ran two re
 | **3rd-Order 15-Level SC-DSM + DWA** *(`N = 53,831`, 135k R + 149k C, 10 ns, `reltol=1e-4`)* | `74.39 s` *(tran)* | `28.94 s` *(tran)* | **`16.79 s`** *(Ada)* / **`19.58 s`** *(BW)* | **`4.43×`** |
 | **11-bit SAR ADC** *(`N = 38,339`, 35.2k R + 10.7k C, 1 init + 5 conv cycles, `reltol=3e-4`)* | `327.8 s` *(`54.6 s/cyc`)* | — | **`180.2 s`** *(`30.0 s/cyc`)* | **`1.82×`** |
 
-#### Long-Duration Coherent ADC FFT Verification (SKY130 11-bit SAR ADC Full R+C+CC PEX, `N = 38,339`)
+#### Single-GPU Continuous Coherent ADC FFT Verification (Two SKY130 11-bit SAR ADC PEX Designs, Zero Chunking)
 
-- **1,024-Point Continuous Coherent FFT (`1,025` cycles = `200.20 µs`, `KBIN = 29`, `fin = 145.000 kHz`, `method=gear`, 1× RTX 6000 Ada, unmodified netlist)**: Completed in **`30,437 s` (`8.45 h`, `9.46M` Newton iters, `singular = 0`)** vs. `~18.7 days` projected CPU KLU (`~53×`), achieving **`ENOB = 9.018 bit`** (`SNDR = 56.06 dB`, `SFDR = 70.76 dB`, calibrated bit-weight reconstruction; `ΔENOB = −0.029 bit` vs. `9.047 bit` signoff reference).
-- **256-Point Coherent FFT Showdown (`257` cycles = `50.20 µs`, `KBIN = 7`, `fin = 140.000 kHz`, `method=gear`, `reltol=3e-4, vntol=1e-6, abstol=1e-13`) vs. 16-Thread Commercial Parallel SPICE (EPYC 16T)**:
+All v0.4 GPU runs below execute on **1 single RTX 6000 Ada GPU (`Host 1`)** in a **single uninterrupted continuous transient (zero phase-chunking)** — directly comparable to 16-thread commercial continuous runs and applicable to any stateful mixed-signal circuit:
 
-| Configuration | Hardware | Netlist / Solver Mode | Wall Time | Speedup (vs. 16T High-Perf / 16T Std) | Reconstructed ENOB (`SNDR` / `SFDR`) | Cycle-by-Cycle Agreement vs. 16T High-Perf Golden (256 cyc) |
-|---|---|---|---:|---:|---|---|
-| **Commercial Parallel SPICE (16T Std)** | EPYC 16T | Unmodified `N = 38,339` / `gear` | `11,262.4 s` (`187.7 min`) | `0.24×` / `1.00×` | `8.148 bit` (`50.82` / `63.16 dB`) | `88/256` exact, `202/256` ≤ 1 LSB, `RMS = 1.66 LSB` |
-| **Commercial Parallel SPICE (16T High-Perf, Golden)** | EPYC 16T | Unmodified `N = 38,339` / `gear` | **`2,695.1 s` (`44.92 min`)** | **`1.00×`** / `4.18×` | **`9.077 bit`** (`56.41` / `68.31 dB`) | Golden reference |
-| **`ngspice-cuda` v0.3 (Unmodified Exact Newton)** | 3× Blackwell (`Host 2`) | **100% Unmodified `N = 38,339` / `gear` (`CHORD=0`)** | **`2,127.2 s` (`35.45 min`)** | **`1.27×`** / **`5.29×`** | **`8.961 bit`** (`55.71` / `66.76 dB`) | **`179/256` exact, `255/256` (`99.6%`) ≤ 1 LSB, `RMS = 0.58 LSB`, `singular = 0`** |
-| **`ngspice-cuda` v0.3 (Exact Short-R + TICER + Chord)** | 2× RTX 6000 Ada (`Host 1`) | Passive `≤1 Ω` + `≤0.5 ps` TICER (`N = 26,348`, `ΔC = -1.1e-14`) / `gear` (`CHORD=1`) | **`1,414.8 s` (`23.58 min`)** | **`1.91×`** / **`7.96×`** | **`9.214 bit`** (`57.24` / `69.06 dB`) | **`169/256` exact, `253/256` (`98.8%`) ≤ 1 LSB, `RMS = 0.79 LSB`, `singular = 0`** |
+- **1,024-Point Continuous Coherent FFT — Design 1 (`N = 38,339`, Full R+C+CC PEX, `1,025` cycles = `200.20 µs`, `KBIN = 29`, `fin = 145.000 kHz`, `method=gear`, 1× RTX 6000 Ada, unmodified netlist, v0.2 Tier-1)**: Completed in **`30,437 s` (`8.45 h`, `9.46M` Newton iters, `singular = 0`)** vs. `~18.7 days` projected CPU KLU (`~53×`), achieving **`ENOB = 9.018 bit`** (`SNDR = 56.06 dB`, `SFDR = 70.76 dB`, calibrated bit-weight reconstruction; `ΔENOB = −0.029 bit` vs. `9.047 bit` signoff reference).
+- **256-Point Continuous Coherent FFT Showdown (`KBIN = 7`, `fin = 140.000 kHz`, `FS = 5.12 MHz`, `method=gear`) vs. 16-Thread Commercial Parallel SPICE (EPYC 16T)**:
 
-*(Note: `method=gear` is essential for switched-capacitor ADC PEX — `method=trap` introduced `−0.35 bit` ringing error even with identical tolerances, whereas `method=gear` matched the 16-thread commercial golden to within `±1 LSB` on `99.6%` of cycles.)*
+**Design 1 — SKY130 11-bit SAR ADC, Dense Full R+C+CC PEX (`N = 38,339`, `lu_nnz[KLU] = 1.76M`, `257` cycles, `reltol=3e-4, vntol=1e-6, abstol=1e-13`)**:
+
+| Configuration (All Continuous 257 Cycles, Zero Chunking) | Hardware | Netlist / Solver | Wall Time | **Est. Speedup vs. CPU `ngspice` KLU\*** | Speedup vs. 16T Commercial (High-Perf / Std) | Reconstructed ENOB (`SNDR` / `SFDR`) | Cycle-by-Cycle Agreement vs. 16T High-Perf Golden (256 cyc) |
+|---|---|---|---:|---:|---:|---|---|
+| **Stock CPU `ngspice-47` KLU (`est.`)** | Host 1 Xeon / EPYC (8T OMP / 1T KLU) | Unmodified `N = 38,339`, `gear` | `~48.3 h` / `~89.7 h` *(est.)* | **`1.0×`** | `0.015×` / `0.065×` | — | — |
+| **Commercial Parallel SPICE (16T Std)** | EPYC 16T | Unmodified `N = 38,339`, `gear` *(default `runlvl=3, bypass=2`)* | `11,262.4 s` (`187.7 min`) | `~15×` / `~29×` | `0.24×` / `1.00×` | `8.148 bit` (`50.82` / `63.16 dB`) | `88/256` exact, `202/256` ≤ 1 LSB, `RMS = 1.66 LSB`, `max = 15` |
+| **Commercial Parallel SPICE (16T High-Perf, Golden)** | EPYC 16T | Unmodified `N = 38,339`, `gear` *(internally filters 6,306 tiny R/zero-C)* | **`2,695.1 s` (`44.92 min`)** | `~64×` / `~120×` | **`1.00×`** / `4.18×` | **`9.078 bit`** (`56.41` / `68.31 dB`) | Golden reference |
+| **`ngspice-cuda` v0.4 (1 GPU Continuous, Unmodified)** | **1× RTX 6000 Ada (`Host 1`)** | **100% Unmodified `N = 38,339`**, `gear` (`SMART_LTE+GEAR_PRED+CHORD=2+PIVOT=1`) | **`3,219.6 s` (`53.66 min`)** | **`~54×`** *(Host 1)* / **`~100×`** *(EPYC)* | `0.84×` / **`3.50×`** *(`2.40×` vs. v0.2 1-GPU)* | **`9.382 bit`** (`58.24` / `69.50 dB`) | **`217/256` (84.8%) exact, `255/256` (99.6%) ≤ 1 LSB, `RMS = 0.66 LSB`, `singular = 0`** *(sole >1 LSB cycle `j=241`: v0.4 `-0.06 LSB` vs. ideal sine, Golden `-8.65 LSB`)* |
+| **`ngspice-cuda` v0.4 (1 GPU Continuous, Path-Bounded RCR)** | **1× RTX 6000 Ada (`Host 1`)** | `bench/rcr_reduce.py` `r_path≤0.5 Ω, τ≤0.5 ps` (`N = 27,342`, `ΔC = -1.05e-14`), `gear` + v0.4 | **`2,411.4 s` (`40.19 min`)** *(`39.81 min` tran)* | **`~72×`** *(Host 1)* / **`~134×`** *(EPYC)* | **`1.12×`** / **`4.67×`** | **`9.064 bit`** (`56.32` / `67.83 dB`) | **`221/256` (86.3%) exact, `256/256` (100.0%) ≤ 1 LSB, `RMS = 0.38 LSB`, `max = 1.04 LSB`, `singular = 0`** |
+
+**Design 2 — SKY130 11-bit Redundant SAR ADC (High-Linearity 10.3-bit / 63.8 dB), Hybrid R+C+CC PEX (`N = 33,450`, `2,452` MIM caps, `lu_nnz[KLU] = 405k`, `258` cycles)**:
+
+| Configuration (All Continuous 258 Cycles, Zero Chunking) | Hardware | Netlist / Solver | Wall Time | **Est. Speedup vs. CPU `ngspice` KLU\*** | Speedup vs. 16T Commercial High-Perf | **SNDR / SFDR / ENOB** (`HD2 / HD3`) | Cycle-by-Cycle Agreement vs. 16T High-Perf Golden (256 cyc) |
+|---|---|---|---:|---:|---:|---|---|
+| **Stock CPU `ngspice-47` KLU (`est.`)** | EPYC (8T OMP / 1T KLU) | Unmodified `N = 33,450`, `gear` | `~9.23 h` *(est.)* | **`1.0×`** | `0.19×` | — | — |
+| **Commercial Parallel SPICE (16T High-Perf, Golden)** | EPYC 16T | Unmodified `N = 33,450`, signoff `runlvl=5, delmax=50p` *(internally filters 5,262 zero-C)* | **`6,296.5 s` (`104.94 min`)** | `~5.3×` | **`1.00×`** | **`63.784 dB` / `76.34 dB` / `10.303 bit`** (`-80.9 / -76.3`) | Golden reference |
+| **`ngspice-cuda` v0.4 (1 GPU Continuous, Unmodified)** | **1× RTX 6000 Ada (`Host 1`)** | **100% Unmodified `N = 33,450`**, `reltol=3e-4, gear` (`SMART_LTE+GEAR_PRED+CHORD=2+PIVOT=1`) | **`3,503.4 s` (`58.39 min`)** | **`~9.5×`** *(EPYC)* | **`1.80×`** | **`63.691 dB` / `76.99 dB` / `10.288 bit`** (`-80.7 / -77.1`) | **`249/256` (97.3%) exact, `256/256` (100.0%) ≤ 1 LSB, `RMS = 0.165 LSB`, `max = 1 LSB`, `singular = 0`** |
+| **`ngspice-cuda` v0.4 (1 GPU Continuous, Path-Bounded RCR)** | **1× RTX 6000 Ada (`Host 1`)** | `bench/rcr_reduce.py` `r_path≤0.5 Ω, τ≤0.5 ps` (`N = 22,700`, `ΔC = -9.92e-15`), `reltol=3e-4, gear` + v0.4 | **`2,512.0 s` (`41.87 min`)** *(`41.52 min` tran)* | **`~13.2×`** *(EPYC)* | **`2.51×`** | **`63.757 dB` / `76.29 dB` / `10.299 bit`** (`-81.8 / -76.3`) | **`245/256` (95.7%) exact, `256/256` (100.0%) ≤ 1 LSB, `RMS = 0.207 LSB`, `max = 1 LSB`, `singular = 0`** |
+
+*\*Estimated stock CPU `ngspice-47` KLU (`OMP_NUM_THREADS=8`, 1T KLU factor) wall times are scaled from direct short-window measurements on the exact unmodified netlists: Design 1 `67.63 ms/iter` on Host 1 Xeon (`32.87 s / 486 iters`) and `125.58 ms/iter` on EPYC (`1,051.14 s / 8,370 iters`, `93.2%` KLU factor) × `~2.57M` stock LTE iters (`~48.3 h` / `~89.7 h`); Design 2 (low-fill hybrid tree `lu_nnz = 405k`) `10.62 ms/iter` on EPYC (`5.32 s / 501 iters`) × `~3.13M` stock LTE iters (`~9.23 h`). On Design 2, the 16T commercial golden used the circuit's signoff `runlvl=5, delmax=50p` (`8.04M` iters), while `ngspice-cuda` v0.4 used `reltol=3e-4, method=gear` (`2.68M` iters) and still matched `249/256` (97.3%) cycles bit-for-bit (`256/256` within ±1 LSB). Note also that `method=gear` is essential for switched-capacitor ADC PEX (`method=trap` introduced `−0.35 bit` ringing error at matched tolerances).*
 
 Accuracy observations vs. the 8-thread Commercial Exact Full-RC golden reference:
 - **15-Level SC-DSM**: `ngspice-cuda` agrees within **`0.114–0.116 mV` RMS** (`0.006%` VDD) on integrator nodes `op1/on1` and **`0.27–0.34 mV` RMS** on digital outputs `b0..b14` (compared to `5.26–18.6 mV` RMS under commercial RC reduction). Because GPU `ngspice-cuda` matches CPU `ngspice-47` KLU within **`≤ 9.2 nV`**, the `0.11 mV` delta reflects upstream `ngspice` vs. commercial timestep/model differences with zero GPU solver degradation.
@@ -160,7 +174,9 @@ Key design choices validated by profiling:
 ```bash
 # Auto-detects CUDSS_ROOT from python3 site-packages if installed via pip,
 # or pass CUDSS_ROOT=/path/to/cudss explicitly.
-# Pass CUDA_ARCH=89 (or 80, 90, 120) if building on a headless node without a local GPU.
+# Pass CUDA_ARCH=89 (or 80, 90, 120) if cross-compiling on a headless node without a local GPU
+# (if omitted on a headless node, defaults to portable sm_80/89/90 + PTX).
+# Pass HOST_ARCH_FLAGS="-march=x86-64-v3" when sharing binaries across heterogeneous CPU clusters.
 CUDA_HOME=/usr/local/cuda ./scripts/build_ngspice_cuda.sh
 ```
 
@@ -175,6 +191,22 @@ OMP_NUM_THREADS=8 NGSPICE_CUDSS=1 ./install/bin/ngspice -b your_pex_deck.cir
 ```
 
 > **OpenMP Thread Tip**: Cap `OMP_NUM_THREADS` to `4–8` (do not leave unset on high-core-count servers, or per-iteration OpenMP barrier overhead will degrade `BSIM4` load performance).
+
+To enable the **v0.4 High-Throughput Analog/Mixed-Signal Profile** (Fixed-Point LTE + Gear-2 quadratic predictor + SPICE-relative GPU KCL-residual-gated Chord-Newton + `CUDSS_PIVOT_NONE`):
+
+```bash
+OMP_NUM_THREADS=8 NGSPICE_CUDSS=1 \
+  NGSPICE_CUDSS_SMART_LTE=1 NGSPICE_CUDSS_GEAR_PRED=1 \
+  NGSPICE_CUDSS_PIVOT_TYPE=1 NGSPICE_CUDSS_CHORD=2 \
+  ./install/bin/ngspice -b your_pex_deck.cir
+```
+
+Optional path-bounded passive RC reduction (`C_tot` conserved to `10⁻¹⁴`, protects all active/port/behavioral nodes):
+
+```bash
+python3 ./bench/rcr_reduce.py input_pex.spice input_pex_rcr.spice \
+  --r-short 0.5 --r-path-max 0.5 --tau-ps 0.5
+```
 
 To compare against stock CPU KLU using the exact same binary:
 
@@ -208,10 +240,15 @@ OMP_NUM_THREADS=8 PRESETS="schematic medium large" NGSPICE_BIN=./install/bin/ngs
 | `NGSPICE_CUDSS_RESMIN` | `1e-3` *(GPU)* / `0` *(CPU)* | Minimum resistance guard in Ohms (accepts `1m`, `100u`, `0` to disable) applied in `REStemp` only when a CUDA GPU is present and `N >= MIN_N` to prevent FP64 condition-number blowup from sub-mΩ extracted metal stubs (skips internal `_int1` behavioral-capacitor resistors). Set `0` or `1e-5` for PDN IR-drop meshes, sub-mΩ current-sense shunts, or high-Q inductor series resistors |
 | `NGSPICE_CUDSS_VERBOSE` | `1` | Print GPU initialization, fill-in, RESMIN guard, and final solve statistics |
 | `NGSPICE_CUDSS_CHECK_RES` | `0` | Set `1` to compute and print exact `||Ax-b||/||b||` on the first 5 solves |
-| `NGSPICE_CUDSS_T1_GPUCAP` | `1` | Enable Tier L0-A GPU-resident linear capacitor RHS and `CAPtrunc` (`0` for CPU flat-SoA CAP) |
-| `NGSPICE_BSIM4_SIMD8` | `1` | Enable Tier L1-B2 8-wide AVX-512 FP64 SoA `BSIM4v5` engine on AVX-512F hosts (`0` for scalar OMP; set `NGSPICE_BSIM4_SIMD8_VERIFY=1` to diff against scalar) |
-| `NGSPICE_CUDSS_PIVOT_TYPE` | `0` | cuDSS pivot mode: `0` = default partial pivoting, `1` = `CUDSS_PIVOT_NONE` (~14% faster refactor on well-conditioned RC-PEX matrices) |
-| `NGSPICE_CUDSS_CHORD` | `0` | Tier L2-A GPU exact-residual Adaptive Chord-Newton (`0` = exact Newton, `1` = skip redundant refactors during `MODEINITFLOAT`, `2` = also `MODEINITPRED`; tune drift threshold via `NGSPICE_CUDSS_CHORD_JTOL`, e.g. `0.35`) |
+| `NGSPICE_CUDSS_T1_GPUCAP` | `1` | Enable Tier L0-A GPU-resident linear capacitor RHS and `CAPtrunc` (`0` for CPU flat-SoA CAP; exact `C == 0` caps are automatically stripped at setup) |
+| `NGSPICE_CUDSS_T1_MOSGATHER` | `1` | Enable Tier L0-B lock-free parallel CSR MOS gather directly into pinned `h_Ax_NL` |
+| `NGSPICE_CUDSS_T1_OVERLAP` | `1` | Enable Tier L0-C GPU linear-RC pre-assembly overlapped concurrently with CPU device load |
+| `NGSPICE_NATIVE_POLYCAP` | `1` | Enable Tier L0-D native `C(V)` polynomial capacitor lowering during netlist parse (avoids behavioral `ASRC` nodes for MIM caps) |
+| `NGSPICE_BSIM4_SIMD8` | `1` | Enable Tier L1-B2 8-wide pure `AVX512F+FMA` FP64 SoA `BSIM4v5` engine (`0` for scalar OMP; `NGSPICE_BSIM4_SIMD8_VERIFY=1` diffs against scalar) |
+| `NGSPICE_CUDSS_SMART_LTE` | `0` | Opt-in v0.4 Fixed-Point LTE timestep controller (`1` solves `(order+1)`-th root + `0.90` safety + 1-step holdoff, cutting SPICE3 rejections ~55% and iterations ~14–23%; default `0` preserves exact CPU KLU timestep schedule) |
+| `NGSPICE_CUDSS_GEAR_PRED` | `0` | Opt-in v0.4 variable-step Lagrange Gear-2 quadratic voltage predictor (`1` extrapolates `CKTrhsOld` from the last 3 converged steps, cutting NR iters and making `CHORD=2` exact on `MODEINITPRED`) |
+| `NGSPICE_CUDSS_PIVOT_TYPE` | `0` | cuDSS pivot mode: `0` = default partial pivoting, `1` = `CUDSS_PIVOT_NONE` (~14% faster refactor; automatically reverts to `CUDSS_PIVOT_AUTO` on singular recovery) |
+| `NGSPICE_CUDSS_CHORD` | `0` | Opt-in Tier L2-A SPICE-relative GPU KCL-residual-gated Chord-Newton (`0` = exact Newton, `1` = `MODEINITFLOAT`, `2` = `MODEINITFLOAT + MODEINITPRED`). Tunables: `NGSPICE_CUDSS_CHORD_JTOL` (`0.50`), `NGSPICE_CUDSS_CHORD_JFLOOR` (`3e-5`), `NGSPICE_CUDSS_CHORD_AG0TOL` (`0.35`), `NGSPICE_CUDSS_CHORD_MAXIT` (`6`), `NGSPICE_CUDSS_CHORD_RTOL` (`1.0`) |
 | `NGSPICE_CUDSS_PROFILE` | `0` | Set `1` to collect per-stage CUDA event timings (`asm`, `refac`, `H2Db`, `solve`) |
 | `NGSPICE_CUDSS_JIT_CACHE` | *(unset)* | Optional directory to cache cuDSS kernel JIT compilation across runs |
 
@@ -224,7 +261,7 @@ OMP_NUM_THREADS=8 PRESETS="schematic medium large" NGSPICE_BIN=./install/bin/ngs
 - `src/cudss_t1_kernels.cu` — CUDA kernels for GPU `Gconst + ag0 * Clin + delta_NL` assembly, GPU linear-cap RHS/`CAPtrunc`, and zero-atomic Chord-Newton residual correction
 - `src/b4v5_simd8.cpp` — Tier L1-B2 8-wide AVX-512 FP64 SoA `BSIM4v5` engine with inline FP64 `exp`/`log` (zero `libmvec` dependency; automatic scalar fallback on non-AVX-512 hosts)
 - `scripts/build_ngspice_cuda.sh` — One-command download, patch, and build script
-- `bench/` — PDK-free synthetic RC-PEX netlist generator (`gen_pex_bench.py`), waveform verifier (`verify_waveforms.py`), and benchmark runner (`run_bench.sh`)
+- `bench/` — PDK-free synthetic RC-PEX netlist generator (`gen_pex_bench.py`), waveform verifier (`verify_waveforms.py`), benchmark runner (`run_bench.sh`), and path-bounded passive RCR reducer (`rcr_reduce.py`)
 - `examples/noise_ubatch/` — Standalone Phase 2 Complex Uniform-Batch `.noise` / `.ac` adjoint GPU prototype
 - `docs/ROADMAP.md` — Development roadmap (Phases 0–3: `.noise` integration, exact Δx-residual Modified-Newton, multi-GPU Uniform Batch, GPU-resident analytical compact models)
 
@@ -235,10 +272,13 @@ OMP_NUM_THREADS=8 PRESETS="schematic medium large" NGSPICE_BIN=./install/bin/ngs
 
 **大規模 R+C+CC ポストレイアウト PEX 過渡解析を CUDA（FP64）で最大 69〜105 倍高速化する ngspice パッチセット — `ngspice-cuda`**
 
-- **重要（正直な適用範囲）**: **小規模なプリレイアウト回路（スケマ）は速くなりません**（デフォルトの `NGSPICE_CUDSS_MIN_N=5000` により自動で CPU KLU 実行を維持します）。v0.2 の GPU 対象は `.option klu` 使用時の **`.op` / `.tran`** です（`.ac` は CPU KLU、`.noise` は CPU SPARSE 1.3）。
+- **重要（正直な適用範囲）**: **小規模なプリレイアウト回路（スケマ）は速くなりません**（デフォルトの `NGSPICE_CUDSS_MIN_N=5000` により自動で CPU KLU 実行を維持します）。v0.4 の GPU 対象は `.option klu` 使用時の **`.op` / `.tran`** です（`.ac` は CPU KLU、`.noise` は CPU SPARSE 1.3）。
 - **劇的に速くなる対象**: 寄生抵抗・寄生容量・カップリング容量が大量に含まれる **大規模・フルブロック／ミリオンノード級の R+C+CC ポストレイアウト PEX 過渡解析** です。単スレッド CPU KLU のボトルネック（全過渡時間の 85〜99%）であるスパース LU 分解と線形 RC スタンプを IEEE-754 FP64 のまま GPU（`NVIDIA cuDSS 1.0`）へオフロードします。
-- **実測成果（すべて過渡解析 `Tran Speedup` / 必要に応じて `Wall` を併記）**:
-  - **PDK 不要ベンチ**（`medium` 14k / `large` 35.6k R+C+CC）：RTX 6000 Ada で **`27.8×`**（`97.1 s → 3.50 s`）/ **`69.3×`**（`729.3 s → 10.52 s`、`worst RMS = 66 nV`）。Blackwell 96 GB でも **`63.2×`**（`758.8 s → 12.02 s`、`worst RMS = 5.95 nV`）を再現確認
+- **v0.4 実測成果（すべて過渡解析 `Tran Speedup` / 必要に応じて `Wall` を併記）**:
+  - **PDK 不要ベンチ**（`medium` 14k / `large` 35.6k R+C+CC）：RTX 6000 Ada で **`27.8×`** / **`69.3×`**、Blackwell Max-Q で **`24.2×`** / **`62.3×`**（v0.4 オプトイン `SMART_LTE+GEAR_PRED` 併用で **`80.4×`**、`9.43 s`）
+  - **SKY130 11-bit SAR ADC 2 設計（256 点コヒーレント FFT・1 GPU 連続実行・チャンク分割ゼロ）**：
+    - **Design 1（高密度 Full R+C+CC PEX, `N=38.3k`, 9.08-bit）**：**1 基の RTX 6000 Ada（0 ライセンス）** ＋ `rcr_reduce.py`（総容量誤差 `-1.05e-14`）＋ v0.4 オプトインで **`40.19 分`**（推定 CPU `ngspice` KLU 比 **約 `72×`〜`134×`**、16T 商用高速並列 SPICE `44.92 分` 比 **`1.12×`**、16T 標準比 **`4.67×`**）。256 周期中 **`221/256`（86.3%）が 0 LSB、`256/256`（100%）が ±1 LSB、`ENOB = 9.064 bit`（対 `9.078 bit`）**。100% 無改変でも 1 GPU 連続 **`53.66 分`**（推定 CPU 比 **約 `54×`〜`100×`**、`255/256` ±1 LSB）
+    - **Design 2（高線形 10.3-bit / 63.8 dB 冗長 SAR, Hybrid R+C+CC PEX, `N=33.5k`, 2,452 MIM 容量）**：**1 基の RTX 6000 Ada（0 ライセンス）・100% 無改変**で **`58.39 分`**（推定 CPU 比 **約 `9.5×`**、16T 商用高速並列 SPICE `104.94 分` 比 **`1.80×`**）、**`SNDR = 63.69 dB / SFDR = 76.99 dB / ENOB = 10.288 bit`**（対 `63.78 dB / 10.303 bit`）、**`249/256`（97.3%）が 0 LSB、`256/256`（100%）が ±1 LSB（`RMS = 0.165 LSB`）**。`rcr_reduce.py` 併用なら 1 GPU 連続 **`41.87 分`**（推定 CPU 比 **約 `13.2×`**、16T 商用比 **`2.51×`**、`63.76 dB`、`245/256` 0 LSB、`256/256` ±1 LSB）
   - **SKY130 実レイアウト PEX（130 nm）**:
     - 15-level SC-DSM **PEX（R+C+CC, 53.8k 方程式, 135k R + 149k C）**：EPYC サーバ（OpenMP 8T / KLU 1T）対比 **`62.25×` tran**（`1,045.0 s → 16.79 s`、全 9 ノード **`max|dV| ≤ 9.2 nV`**）。匿名商用並列 SPICE（8T 無縮約フル RC）比でも **`4.43×`**（`74.39 s → 16.79 s`、`op1/on1` RMS `0.114–0.116 mV`）
     - 11-bit SAR ADC **PEX（R+C+CC, 38.3k）**：匿名商用並列 SPICE（8T 無縮約）比 **`1.82×`**（`327.8 s → 180.2 s`、変換 5 サイクル中 4 サイクル `0.00 LSB` 完全一致）

@@ -185,6 +185,15 @@ __device__ __forceinline__ double warp_min_f64(double val)
     return val;
 }
 
+__device__ __forceinline__ double warp_max_f64(double val)
+{
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        double other = __shfl_down_sync(0xffffffffu, val, offset);
+        val = fmax(val, other);
+    }
+    return val;
+}
+
 __global__ void k_cap_trunc_stage1(
     int n_caps,
     const double * __restrict__ q0,
@@ -206,6 +215,7 @@ __global__ void k_cap_trunc_stage1(
     double reltol,
     double chgtol,
     double trtol,
+    int smart_lte,
     double init_ts,
     double * __restrict__ d_block_min)
 {
@@ -222,7 +232,15 @@ __global__ void k_cap_trunc_stage1(
         0.08333333333
     };
 
-    double factor = is_gear ? gearCoeff[order - 1] : trapCoeff[order - 1];
+    int ord = order;
+    if (ord < 1) ord = 1;
+    if (is_gear) {
+        if (ord > 6) ord = 6;
+    } else {
+        if (ord > 2) ord = 2;
+    }
+
+    double factor = is_gear ? gearCoeff[ord - 1] : trapCoeff[ord - 1];
     double deltaOld[7] = { d0, d1, d2, d3, d4, d5, d6 };
     double inv_delta = 1.0 / delta;
     double best = init_ts;
@@ -238,25 +256,23 @@ __global__ void k_cap_trunc_stage1(
         double cv1 = c1[k];
 
         double volttol = abstol + reltol * fmax(fabs(cv0), fabs(cv1));
-        double chargetol = fmax(fabs(qv0), fabs(qv1));
-        chargetol = reltol * fmax(chargetol, chgtol) * inv_delta;
-        double tol = fmax(volttol, chargetol);
+        double qtol_raw = reltol * fmax(fmax(fabs(qv0), fabs(qv1)), chgtol);
 
         double diff[8];
         double deltmp[8];
         diff[0] = qv0;
         diff[1] = qv1;
-        if (order >= 1) diff[2] = q2[k];
-        if (order >= 2) diff[3] = q3[k];
-        if (order >= 3) diff[4] = q4[k];
-        if (order >= 4) diff[5] = q5[k];
-        if (order >= 5) diff[6] = q6[k];
-        if (order >= 6) diff[7] = q7[k];
+        if (ord >= 1) diff[2] = q2[k];
+        if (ord >= 2) diff[3] = q3[k];
+        if (ord >= 3) diff[4] = q4[k];
+        if (ord >= 4) diff[5] = q5[k];
+        if (ord >= 5) diff[6] = q6[k];
+        if (ord >= 6) diff[7] = q7[k];
 
-        for (int i = 0; i <= order; ++i) {
+        for (int i = 0; i <= ord; ++i) {
             deltmp[i] = deltaOld[i];
         }
-        int j = order;
+        int j = ord;
         for (;;) {
             for (int i = 0; i <= j; ++i) {
                 diff[i] = (diff[i] - diff[i + 1]) / deltmp[i];
@@ -268,14 +284,36 @@ __global__ void k_cap_trunc_stage1(
         }
 
         double denom = fmax(abstol, factor * fabs(diff[0]));
-        double del = trtol * tol / denom;
-        if (order == 2) {
-            del = sqrt(del);
-        } else if (order == 3) {
-            del = cbrt(del);
-        } else if (order > 3) {
-            del = exp(log(del) / (double) order);
+        double del;
+        if (smart_lte) {
+            double dv = trtol * volttol / denom;
+            double dq = trtol * qtol_raw / denom;
+            if (ord == 1) {
+                dq = sqrt(dq);
+            } else if (ord == 2) {
+                dv = sqrt(dv);
+                dq = cbrt(dq);
+            } else if (ord == 3) {
+                dv = cbrt(dv);
+                dq = pow(dq, 0.25);
+            } else if (ord > 3) {
+                dv = exp(log(dv) / (double) ord);
+                dq = exp(log(dq) / (double) (ord + 1));
+            }
+            del = fmax(dv, dq);
+        } else {
+            double chargetol = qtol_raw * inv_delta;
+            double tol = fmax(volttol, chargetol);
+            del = trtol * tol / denom;
+            if (ord == 2) {
+                del = sqrt(del);
+            } else if (ord == 3) {
+                del = cbrt(del);
+            } else if (ord > 3) {
+                del = exp(log(del) / (double) ord);
+            }
         }
+        if (!isfinite(del)) del = 0.0;
         best = fmin(best, del);
     }
 
@@ -367,6 +405,143 @@ __global__ void k_chord_rhs_correct(
 
     if (corr != 0.0) {
         d_b[row] += corr;
+    }
+}
+
+/*
+ * Exact GPU KCL residual & step-norm reduction after Chord-Newton solve:
+ *   Since A_fac * V_{k+1} = b_cur + (A_fac - A_cur) * V_k,
+ *   the exact linearized KCL residual is:
+ *     r = b_cur - A_cur * V_{k+1} = (A_fac - A_cur) * (V_{k+1} - V_k)
+ *       = [(A_NL_fac - A_NL_cur) + dag0 * C_lin] * (d_x - d_x_prev).
+ *   Computes max_i |r_i| and max_i |dx_i| in ~10 us with zero extra syncs!
+ */
+__global__ void k_chord_res_stage1(
+    const int * __restrict__ d_nl_csr_row,
+    const int * __restrict__ d_nl_csr_col,
+    const int * __restrict__ d_nl_csr_nlk,
+    const double * __restrict__ d_Ax_NL_fac,
+    const double * __restrict__ d_Ax_NL_cur,
+    const double * __restrict__ d_x,
+    const double * __restrict__ d_x_prev,
+    const int * __restrict__ d_Ap,
+    const int * __restrict__ d_Ai,
+    const double * __restrict__ d_Ax_Clin,
+    double dag0,
+    double abstol,
+    double reltol,
+    int n,
+    double * __restrict__ d_block_res,
+    double * __restrict__ d_block_dv)
+{
+    double max_nres = 0.0; /* max_i |r_i| / (10*abstol + 0.5*reltol*I_scale_i) */
+    double max_dv   = 0.0;
+
+    int tid = threadIdx.x;
+    int idx = blockIdx.x * blockDim.x + tid;
+    int stride = blockDim.x * gridDim.x;
+    const double abs_floor = fmax(10.0 * abstol, 1.0e-12);
+    const double rel_scale = 0.5 * reltol;
+
+    for (int row = idx; row < n; row += stride) {
+        double xv = d_x[row];
+        double dv = fabs(xv - d_x_prev[row]);
+        if (!isfinite(xv)) {
+            max_nres = 1.0e300;
+            max_dv   = 1.0e300;
+            continue;
+        }
+        if (dv > max_dv) max_dv = dv;
+
+        double r = 0.0;
+        double i_scale = 0.0;
+        int p0 = d_nl_csr_row[row];
+        int p1 = d_nl_csr_row[row + 1];
+        for (int p = p0; p < p1; ++p) {
+            int nlk = d_nl_csr_nlk[p];
+            double ac = d_Ax_NL_cur[nlk];
+            double da = d_Ax_NL_fac[nlk] - ac;
+            int col = d_nl_csr_col[p];
+            if (da != 0.0) {
+                r += da * (d_x[col] - d_x_prev[col]);
+                i_scale += fabs(ac) * fabs(d_x[col]);
+            }
+        }
+        if (dag0 != 0.0) {
+            int c0 = d_Ap[row];
+            int c1 = d_Ap[row + 1];
+            double csum = 0.0;
+            double cscale = 0.0;
+            for (int p = c0; p < c1; ++p) {
+                double c = d_Ax_Clin[p];
+                if (c != 0.0) {
+                    int col = d_Ai[p];
+                    csum += c * (d_x[col] - d_x_prev[col]);
+                    cscale += fabs(c) * fabs(d_x[col]);
+                }
+            }
+            r += dag0 * csum;
+            i_scale += fabs(dag0) * cscale;
+        }
+        double tol = abs_floor + rel_scale * i_scale;
+        double nres = fabs(r) / tol;
+        if (!isfinite(nres)) nres = 1.0e300;
+        if (nres > max_nres) max_nres = nres;
+    }
+
+    max_nres = warp_max_f64(max_nres);
+    max_dv   = warp_max_f64(max_dv);
+    __shared__ double s_res[32];
+    __shared__ double s_dv[32];
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    if (lane == 0) {
+        s_res[warp] = max_nres;
+        s_dv[warp]  = max_dv;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        int n_warps = blockDim.x >> 5;
+        double vr = (lane < n_warps) ? s_res[lane] : 0.0;
+        double vd = (lane < n_warps) ? s_dv[lane]  : 0.0;
+        vr = warp_max_f64(vr);
+        vd = warp_max_f64(vd);
+        if (lane == 0) {
+            d_block_res[blockIdx.x] = vr;
+            d_block_dv[blockIdx.x]  = vd;
+        }
+    }
+}
+
+__global__ void k_chord_res_stage2(
+    const double * __restrict__ d_block_res,
+    const double * __restrict__ d_block_dv,
+    int n_blocks,
+    double * __restrict__ d_out_stats)
+{
+    double mr = 0.0, md = 0.0;
+    for (int i = threadIdx.x; i < n_blocks; i += blockDim.x) {
+        mr = fmax(mr, d_block_res[i]);
+        md = fmax(md, d_block_dv[i]);
+    }
+    mr = warp_max_f64(mr);
+    md = warp_max_f64(md);
+    __shared__ double s_res[32];
+    __shared__ double s_dv[32];
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    if (lane == 0) { s_res[warp] = mr; s_dv[warp] = md; }
+    __syncthreads();
+    if (warp == 0) {
+        int n_warps = blockDim.x >> 5;
+        double vr = (lane < n_warps) ? s_res[lane] : 0.0;
+        double vd = (lane < n_warps) ? s_dv[lane]  : 0.0;
+        vr = warp_max_f64(vr);
+        vd = warp_max_f64(vd);
+        if (lane == 0) {
+            d_out_stats[0] = vr;
+            d_out_stats[1] = vd;
+        }
     }
 }
 
@@ -531,6 +706,7 @@ int cudss_t1_cap_trunc_gpu(
     double reltol,
     double chgtol,
     double trtol,
+    int smart_lte,
     double init_ts,
     double *d_block_min,
     int max_blocks,
@@ -551,7 +727,7 @@ int cudss_t1_cap_trunc_gpu(
         is_gear, order, delta,
         delta_old[0], delta_old[1], delta_old[2], delta_old[3],
         delta_old[4], delta_old[5], delta_old[6],
-        abstol, reltol, chgtol, trtol, init_ts,
+        abstol, reltol, chgtol, trtol, smart_lte, init_ts,
         d_block_min);
     k_cap_trunc_stage2<<<1, 256, 0, stream>>>(
         d_block_min, grid, init_ts, d_out_min);
@@ -580,6 +756,42 @@ int cudss_t1_chord_rhs_correct_gpu(
         d_b, d_nl_csr_row, d_nl_csr_col, d_nl_csr_nlk,
         d_Ax_NL_fac, d_Ax_NL_cur, d_x_prev,
         d_Ap, d_Ai, d_Ax_Clin, dag0, n);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 1;
+}
+
+int cudss_t1_chord_res_infnorm_gpu(
+    const int *d_nl_csr_row,
+    const int *d_nl_csr_col,
+    const int *d_nl_csr_nlk,
+    const double *d_Ax_NL_fac,
+    const double *d_Ax_NL_cur,
+    const double *d_x,
+    const double *d_x_prev,
+    const int *d_Ap,
+    const int *d_Ai,
+    const double *d_Ax_Clin,
+    double dag0,
+    double abstol,
+    double reltol,
+    int n,
+    double *d_block_res,
+    double *d_block_dv,
+    int max_blocks,
+    double *d_out_stats,
+    cudaStream_t stream)
+{
+    if (n <= 0) return 0;
+    const int block = 256;
+    int grid = (n + block - 1) / block;
+    if (grid > max_blocks) grid = max_blocks;
+    if (grid < 1) grid = 1;
+    k_chord_res_stage1<<<grid, block, 0, stream>>>(
+        d_nl_csr_row, d_nl_csr_col, d_nl_csr_nlk,
+        d_Ax_NL_fac, d_Ax_NL_cur, d_x, d_x_prev,
+        d_Ap, d_Ai, d_Ax_Clin, dag0, abstol, reltol, n,
+        d_block_res, d_block_dv);
+    k_chord_res_stage2<<<1, 256, 0, stream>>>(
+        d_block_res, d_block_dv, grid, d_out_stats);
     return (cudaGetLastError() == cudaSuccess) ? 0 : 1;
 }
 

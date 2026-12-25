@@ -17,6 +17,14 @@ CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 BUILD_ROOT="${BUILD_ROOT:-$REPO_ROOT/build}"
 PREFIX="${PREFIX:-$REPO_ROOT/install}"
 JOBS="${JOBS:-$(nproc)}"
+CC="${CC:-gcc}"
+CXX="${CXX:-g++}"
+HOST_ARCH_EXPLICIT=0
+if [ -n "${HOST_ARCH_FLAGS+x}" ]; then
+  HOST_ARCH_EXPLICIT=1
+else
+  HOST_ARCH_FLAGS="-march=native"
+fi
 
 # Auto-detect CUDSS_ROOT from active python environment if not explicitly set
 if [ -z "${CUDSS_ROOT:-}" ]; then
@@ -37,12 +45,30 @@ if [ -z "${CUDSS_ROOT:-}" ] || [ ! -f "$CUDSS_ROOT/include/cudss.h" ]; then
   exit 1
 fi
 
+CUDA_LIBDIR="$CUDA_HOME/lib64"
+if [ ! -d "$CUDA_LIBDIR" ] && [ -d "$CUDA_HOME/lib" ]; then
+  CUDA_LIBDIR="$CUDA_HOME/lib"
+fi
+
+NVCC_BIN="${NVCC_BIN:-$CUDA_HOME/bin/nvcc}"
+if [ ! -x "$NVCC_BIN" ] && [ -x "$CUDSS_ROOT/bin/nvcc" ]; then
+  NVCC_BIN="$CUDSS_ROOT/bin/nvcc"
+elif [ ! -x "$NVCC_BIN" ] && command -v nvcc >/dev/null 2>&1; then
+  NVCC_BIN="$(command -v nvcc)"
+fi
+if [ ! -x "$NVCC_BIN" ]; then
+  echo "ERROR: nvcc not found (checked $CUDA_HOME/bin/nvcc, $CUDSS_ROOT/bin/nvcc, PATH). Set CUDA_HOME or NVCC_BIN." >&2
+  exit 1
+fi
+
 echo "=== ngspice-cuda build configuration ==="
-echo "  NGSPICE_VER : $NGSPICE_VER"
-echo "  CUDA_HOME   : $CUDA_HOME"
-echo "  CUDSS_ROOT  : $CUDSS_ROOT"
-echo "  PREFIX      : $PREFIX"
-echo "  JOBS        : $JOBS"
+echo "  NGSPICE_VER     : $NGSPICE_VER"
+echo "  CC / CXX        : $CC / $CXX"
+echo "  HOST_ARCH_FLAGS : $HOST_ARCH_FLAGS"
+echo "  CUDA_HOME       : $CUDA_HOME"
+echo "  CUDSS_ROOT      : $CUDSS_ROOT"
+echo "  PREFIX          : $PREFIX"
+echo "  JOBS            : $JOBS"
 
 mkdir -p "$BUILD_ROOT"
 cd "$BUILD_ROOT"
@@ -75,16 +101,23 @@ cp -f "$REPO_ROOT/src/"*.h src/maths/KLU/ 2>/dev/null || true
 
 EXTRA_LIBS=""
 if ls "$REPO_ROOT/src/"*.cu >/dev/null 2>&1; then
-  CUDA_ARCH="${CUDA_ARCH:-native}"
-  case "$CUDA_ARCH" in
-    [0-9][0-9]|[0-9][0-9][0-9]) CUDA_ARCH="sm_${CUDA_ARCH}" ;;
-  esac
-  echo "Compiling CUDA helper kernels (arch=$CUDA_ARCH)..."
+  if [ -n "${CUDA_ARCH:-}" ]; then
+    case "$CUDA_ARCH" in
+      [0-9][0-9]|[0-9][0-9][0-9]) NVCC_ARCH_FLAGS="-arch=sm_${CUDA_ARCH}" ;;
+      *) NVCC_ARCH_FLAGS="-arch=${CUDA_ARCH}" ;;
+    esac
+  elif command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+    NVCC_ARCH_FLAGS="-arch=native"
+  else
+    # Portable multi-arch PTX/SASS fallback for headless login/CI build nodes
+    NVCC_ARCH_FLAGS="-gencode arch=compute_80,code=sm_80 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_90,code=compute_90"
+  fi
+  echo "Compiling CUDA helper kernels ($NVCC_ARCH_FLAGS)..."
   OBJS=""
   for cu in "$REPO_ROOT/src/"*.cu; do
     obj="$BUILD_ROOT/$(basename "${cu%.cu}").o"
-    "$CUDA_HOME/bin/nvcc" -O3 -std=c++17 -arch="$CUDA_ARCH" -Xcompiler -fPIC \
-      -I"$CUDSS_ROOT/include" -c "$cu" -o "$obj"
+    "$NVCC_BIN" -O3 -std=c++17 $NVCC_ARCH_FLAGS -Xcompiler -fPIC \
+      -I"$CUDA_HOME/include" -I"$CUDSS_ROOT/include" -c "$cu" -o "$obj"
     OBJS="$OBJS $obj"
   done
   ar rcs "$BUILD_ROOT/cudss_link/libcudss_t1_kern.a" $OBJS
@@ -94,7 +127,7 @@ fi
 mkdir -p "$BUILD_ROOT/build_obj"
 cd "$BUILD_ROOT/build_obj"
 
-"$BUILD_ROOT/ngspice-${NGSPICE_VER}/configure" \
+CC="$CC" CXX="$CXX" "$BUILD_ROOT/ngspice-${NGSPICE_VER}/configure" \
   --prefix="$PREFIX" \
   --enable-klu \
   --enable-openmp \
@@ -104,18 +137,18 @@ cd "$BUILD_ROOT/build_obj"
   --disable-debug \
   --without-x \
   --without-readline \
-  CFLAGS="-O3 -march=native" \
+  CFLAGS="-O3 $HOST_ARCH_FLAGS" \
   CPPFLAGS="-DNGSPICE_CUDSS -I$CUDA_HOME/include -I$CUDSS_ROOT/include" \
-  LDFLAGS="-L$BUILD_ROOT/cudss_link -L$CUDSS_ROOT/lib -L$CUDA_HOME/lib64 -Wl,-rpath,$CUDSS_ROOT/lib -Wl,-rpath,$CUDA_HOME/lib64" \
+  LDFLAGS="-L$BUILD_ROOT/cudss_link -L$CUDSS_ROOT/lib -L$CUDA_LIBDIR -Wl,-rpath,$CUDSS_ROOT/lib -Wl,-rpath,$CUDA_LIBDIR" \
   LIBS="$EXTRA_LIBS -lcudss -lcudart -lstdc++"
 
 if [ -f "$REPO_ROOT/src/b4v5_simd8.cpp" ]; then
-  SIMD_FLAGS="-O3 -std=c++14 -march=native -fopenmp -fPIC"
-  if grep -qw avx512f /proc/cpuinfo 2>/dev/null; then
-    SIMD_FLAGS="$SIMD_FLAGS -mavx512f -mavx512dq -mfma"
+  SIMD_FLAGS="-O3 -std=c++14 $HOST_ARCH_FLAGS -fopenmp -fPIC"
+  if [ "$HOST_ARCH_EXPLICIT" -eq 0 ] && grep -qw avx512f /proc/cpuinfo 2>/dev/null; then
+    SIMD_FLAGS="$SIMD_FLAGS -mavx512f -mfma"
   fi
-  echo "Compiling Tier L1-B2 BSIM4v5 SIMD8 engine ($SIMD_FLAGS)..."
-  g++ $SIMD_FLAGS -DHAVE_CONFIG_H -DUSE_OMP -DKLU -DNGSPICE_CUDSS \
+  echo "Compiling Tier L1-B2 BSIM4v5 SIMD8 engine ($CXX $SIMD_FLAGS)..."
+  "$CXX" $SIMD_FLAGS -DHAVE_CONFIG_H -DUSE_OMP -DNGSPICE_CUDSS \
     -I"$BUILD_ROOT/build_obj/src/include" \
     -I"$BUILD_ROOT/ngspice-${NGSPICE_VER}/src/include" \
     -I"$BUILD_ROOT/ngspice-${NGSPICE_VER}/src/spicelib/devices/bsim4v5" \

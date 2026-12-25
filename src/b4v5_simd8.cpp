@@ -266,7 +266,7 @@ static inline v8d operator+(v8d a, v8d b) { return v8d(_mm512_add_pd(a.v, b.v));
 static inline v8d operator-(v8d a, v8d b) { return v8d(_mm512_sub_pd(a.v, b.v)); }
 static inline v8d operator*(v8d a, v8d b) { return v8d(_mm512_mul_pd(a.v, b.v)); }
 static inline v8d operator/(v8d a, v8d b) { return v8d(_mm512_div_pd(a.v, b.v)); }
-static inline v8d operator-(v8d a) { return v8d(_mm512_xor_pd(a.v, _mm512_set1_pd(-0.0))); }
+static inline v8d operator-(v8d a) { return v8d(_mm512_sub_pd(_mm512_setzero_pd(), a.v)); }
 static inline v8d &operator+=(v8d &a, v8d b) { a.v = _mm512_add_pd(a.v, b.v); return a; }
 static inline v8d &operator-=(v8d &a, v8d b) { a.v = _mm512_sub_pd(a.v, b.v); return a; }
 static inline v8d &operator*=(v8d &a, v8d b) { a.v = _mm512_mul_pd(a.v, b.v); return a; }
@@ -285,14 +285,15 @@ static inline v8d v8_sel(__mmask8 m, v8d a_if_true, v8d b_if_false) {
 static inline v8d v8_min(v8d a, v8d b) { return v8d(_mm512_min_pd(a.v, b.v)); }
 static inline v8d v8_max(v8d a, v8d b) { return v8d(_mm512_max_pd(a.v, b.v)); }
 static inline v8d v8_sqrt(v8d a) {
-    return v8d(_mm512_sqrt_pd(_mm512_max_pd(a.v, _mm512_setzero_pd())));
+    /* Put constant first so x86 vmaxpd propagates NaN from a.v instead of masking it to 0.0 */
+    return v8d(_mm512_sqrt_pd(_mm512_max_pd(_mm512_setzero_pd(), a.v)));
 }
 static inline v8d v8_exp_safe(v8d a) {
-    __m512d clamped = _mm512_min_pd(_mm512_max_pd(a.v, _mm512_set1_pd(-100.0)), _mm512_set1_pd(100.0));
+    __m512d clamped = _mm512_min_pd(_mm512_set1_pd(100.0), _mm512_max_pd(_mm512_set1_pd(-100.0), a.v));
     return v8d(avx512_exp_pd(clamped));
 }
 static inline v8d v8_log_safe(v8d a) {
-    __m512d clamped = _mm512_max_pd(a.v, _mm512_set1_pd(1.0e-300));
+    __m512d clamped = _mm512_max_pd(_mm512_set1_pd(1.0e-300), a.v);
     return v8d(avx512_log_pd(clamped));
 }
 static inline v8d v8_exp_m(__mmask8 mask, v8d a, v8d def = v8d(1.0)) {
@@ -433,6 +434,9 @@ struct alignas(64) B4v5Simd8Chunk {
 };
 
 struct B4v5Simd8Plan {
+    CKTcircuit *cached_ckt = nullptr;
+    double cached_temp = -1.0e30;
+    unsigned long long cached_gen = 0;
     BSIM4v5model *head_model = nullptr;
     BSIM4v5instance *first_inst = nullptr;
     int inst_count = 0;
@@ -443,6 +447,9 @@ struct B4v5Simd8Plan {
         for (auto *c : chunks) std::free(c);
         chunks.clear();
         fallback.clear();
+        cached_ckt = nullptr;
+        cached_temp = -1.0e30;
+        cached_gen = 0;
         head_model = nullptr;
         first_inst = nullptr;
         inst_count = 0;
@@ -488,10 +495,13 @@ static int bucket_key(BSIM4v5instance *h, BSIM4v5model *m) {
     return k;
 }
 
-static void build_plan(BSIM4v5model *head) {
+static void build_plan(BSIM4v5model *head, CKTcircuit *ckt, unsigned long long gen) {
     g_plan.clear();
     if (!head || !head->BSIM4v5InstanceArray || head->BSIM4v5InstCount <= 0) return;
 
+    g_plan.cached_ckt = ckt;
+    g_plan.cached_temp = ckt ? ckt->CKTtemp : -1.0e30;
+    g_plan.cached_gen = gen;
     g_plan.head_model = head;
     g_plan.first_inst = head->BSIM4v5InstanceArray[0];
     g_plan.inst_count = head->BSIM4v5InstCount;
@@ -802,8 +812,20 @@ static int eval_chunk_simd8_tpl(const B4v5Simd8Chunk * __restrict__ c, CKTcircui
     double * __restrict__ s0 = ckt->CKTstate0;
     const double * __restrict__ s1 = ckt->CKTstate1;
     const double * __restrict__ s2 = ckt->CKTstate2;
-    const int is_pred = (ckt->CKTmode & MODEINITPRED) ? 1 : 0;
-    const double xfact = is_pred ? (ckt->CKTdelta / ckt->CKTdeltaOld[1]) : 0.0;
+    int gear_pred_rhs = 0;
+#if defined(KLU) && defined(NGSPICE_CUDSS)
+    if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix &&
+        ckt->CKTmatrix->SMPkluMatrix->CUDSS_gear_pred_active)
+        gear_pred_rhs = 1;
+#endif
+#ifndef PREDICTOR
+    const int is_pred_secant = ((ckt->CKTmode & MODEINITPRED) && !gear_pred_rhs) ? 1 : 0;
+    const int is_pred_rhs    = ((ckt->CKTmode & MODEINITPRED) &&  gear_pred_rhs) ? 1 : 0;
+#else
+    const int is_pred_secant = 0;
+    const int is_pred_rhs    = (ckt->CKTmode & MODEINITPRED) ? 1 : 0;
+#endif
+    const double xfact = is_pred_secant ? (ckt->CKTdelta / ckt->CKTdeltaOld[1]) : 0.0;
     const double gmin = ckt->CKTgmin;
     const double ag0_s = ckt->CKTag[0];
     const int rbodyMod = (T_RBODY >= 0) ? T_RBODY : c->rbodyMod;
@@ -820,7 +842,7 @@ static int eval_chunk_simd8_tpl(const B4v5Simd8Chunk * __restrict__ c, CKTcircui
         BSIM4v5instance *h = c->inst[l];
         double vds, vgs, vbs, vdbs, vsbs, vses, vdes;
         double vds0, vgs0, vbs0, vbd0, vdbs0, vdbd0, vsbs0, vses0, vdes0;
-        if (is_pred) {
+        if (is_pred_secant) {
             vds0 = s1[c->st_vds[l]]; s0[c->st_vds[l]] = vds0;
             vds  = (1.0 + xfact) * vds0 - xfact * s2[c->st_vds[l]];
             vgs0 = s1[c->st_vgs[l]]; s0[c->st_vgs[l]] = vgs0;
@@ -851,24 +873,42 @@ static int eval_chunk_simd8_tpl(const B4v5Simd8Chunk * __restrict__ c, CKTcircui
             vds = tp * (rhsOld[c->dNodePrime[l]] - vsp);
             vgs = tp * (rhsOld[c->gNodePrime[l]] - vsp);
             vbs = tp * (rhsOld[c->bNodePrime[l]] - vsp);
-            vds0 = s0[c->st_vds[l]];
-            vgs0 = s0[c->st_vgs[l]];
-            vbs0 = s0[c->st_vbs[l]];
-            vbd0 = s0[c->st_vbd[l]];
+            if (is_pred_rhs) {
+                vds0 = s1[c->st_vds[l]]; s0[c->st_vds[l]] = vds0;
+                vgs0 = s1[c->st_vgs[l]]; s0[c->st_vgs[l]] = vgs0;
+                vbs0 = s1[c->st_vbs[l]]; s0[c->st_vbs[l]] = vbs0;
+                vbd0 = vbs0 - vds0;      s0[c->st_vbd[l]] = vbd0;
+            } else {
+                vds0 = s0[c->st_vds[l]];
+                vgs0 = s0[c->st_vgs[l]];
+                vbs0 = s0[c->st_vbs[l]];
+                vbd0 = s0[c->st_vbd[l]];
+            }
             if (rbodyMod) {
                 vdbs  = tp * (rhsOld[c->dbNode[l]] - vsp);
                 vsbs  = tp * (rhsOld[c->sbNode[l]] - vsp);
-                vdbs0 = s0[c->st_vdbs[l]];
-                vdbd0 = s0[c->st_vdbd[l]];
-                vsbs0 = s0[c->st_vsbs[l]];
+                if (is_pred_rhs) {
+                    vdbs0 = s1[c->st_vdbs[l]]; s0[c->st_vdbs[l]] = vdbs0;
+                    vdbd0 = vdbs0 - vds0;      s0[c->st_vdbd[l]] = vdbd0;
+                    vsbs0 = s1[c->st_vsbs[l]]; s0[c->st_vsbs[l]] = vsbs0;
+                } else {
+                    vdbs0 = s0[c->st_vdbs[l]];
+                    vdbd0 = s0[c->st_vdbd[l]];
+                    vsbs0 = s0[c->st_vsbs[l]];
+                }
             } else {
                 vdbs = vdbs0 = vdbd0 = vsbs = vsbs0 = 0.0;
             }
             if (rdsMod) {
                 vses  = tp * (rhsOld[c->sNode[l]] - vsp);
                 vdes  = tp * (rhsOld[c->dNode[l]] - vsp);
-                vses0 = s0[c->st_vses[l]];
-                vdes0 = s0[c->st_vdes[l]];
+                if (is_pred_rhs) {
+                    vses0 = s1[c->st_vses[l]]; s0[c->st_vses[l]] = vses0;
+                    vdes0 = s1[c->st_vdes[l]]; s0[c->st_vdes[l]] = vdes0;
+                } else {
+                    vses0 = s0[c->st_vses[l]];
+                    vdes0 = s0[c->st_vdes[l]];
+                }
             } else {
                 vses = vses0 = vdes = vdes0 = 0.0;
             }
@@ -2921,10 +2961,14 @@ extern "C" int BSIM4v5_simd8_load_omp_only(GENmodel *inModel, CKTcircuit *ckt) {
     BSIM4v5model *head = (BSIM4v5model *) inModel;
     if (!head || !head->BSIM4v5InstanceArray || head->BSIM4v5InstCount < 8) return -1;
 
-    if (g_plan.head_model != head ||
+    unsigned long long cur_gen = ngspice_ckt_cache_gen();
+    if (g_plan.cached_ckt != ckt ||
+        g_plan.cached_temp != ckt->CKTtemp ||
+        g_plan.cached_gen != cur_gen ||
+        g_plan.head_model != head ||
         g_plan.first_inst != head->BSIM4v5InstanceArray[0] ||
         g_plan.inst_count != head->BSIM4v5InstCount) {
-        build_plan(head);
+        build_plan(head, ckt, cur_gen);
     }
     if (g_plan.chunks.empty()) return -1;
 
