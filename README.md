@@ -29,6 +29,7 @@ Hardware: **Ada** = Xeon w5-3535X + 1× RTX 6000 Ada 48 GB; **Blackwell** = Xeon
 |---|---:|---:|---:|---:|---|
 | **Pre-layout Schematic** *(PDK-free, R=0)* | `839` | **`0.75 s`** | `1.50 s` *(forced)* | **`0.50×`** *(stays on CPU)* | `RMS = 0.33 mV` |
 | **PDK-Free RC-PEX `large`** *(`bench/run_bench.sh`)* | `35.6k` | `729 s` / `758 s` | **`10.5 s`** *(Ada)* / **`9.4 s`** *(BW opt-in)* | **`69×`** *(Ada)* / **`80×`** *(BW opt-in)* | `RMS ≤ 0.55 mV` (`PASS`) |
+| **ASAP7 7nm FinFET (`BSIM-CMG` OSDI)** *(`medium` / `xlarge`)* | `14.2k` / `60.4k` | `198.3 s` / *>3 h est.* | **`3.26 s`** / **`20.2 s`** *(BW)* | **`60.9×`** *(`69×` F+S)* / *scaling* | **`RMS = 1.30 µV`** (`760/760` iters) |
 | **SKY130 11-bit SAR — Design 1** *(Full R+C+CC, 256-pt FFT)* | `38.3k` | `~48–90 h` *(est.\*)* | **`40.2 min`** *(RCR)* / **`53.7 min`** *(Unmod)* | **`~72–134×`** *(RCR)* / **`~54–100×`** *(Unmod)* | **`256/256` ≤ 1 LSB** (`9.06` vs. `9.08 bit`) |
 | **SKY130 11-bit SAR — Design 2** *(High-Lin. 63.8 dB, 256-pt FFT)* | `33.5k` | `~8.1 h` *(est.\*)* | **`41.9 min`** *(RCR)* / **`58.4 min`** *(Unmod)* | **`~11.7×`** *(RCR)* / **`~8.4×`** *(Unmod)* | **`256/256` ≤ 1 LSB** (`63.76` vs. `63.78 dB`) |
 | **SKY130 15-Level SC-DSM** *(Full R+C+CC, 10 ns)* | `53.8k` | `1,045 s` | **`16.8 s`** *(Ada)* | **`62×`** *(`4.4×` vs. 8T Comm.)* | `max\|dV\| ≤ 9.2 nV` |
@@ -72,7 +73,24 @@ Zero external PDK required (built-in `BSIM4` models + multi-layer `R+C+CC` meshe
 </details>
 
 <details>
-<summary><b>2. Additional SKY130 Mixed-Signal PEX Circuits (PLL, 15-Level DSM, C-only, 1,024-pt FFT)</b></summary>
+<summary><b>2. Open-Source ASAP7 7nm FinFET (<code>BSIM-CMG 107.0</code> OSDI — <code>bench/asap7_osdi/</code>)</b></summary>
+
+Reproducible 7nm FinFET (`VDD = 0.70 V`, `Lg = 20 nm`, StrongARM dynamic comparators + active chains + 3D `R+C+CC` mesh via OpenVAF / OSDI on 1× Blackwell Max-Q, 4T OpenMP, `reltol=1e-4`, Gear — zero proprietary PDKs):
+
+| Preset | `N` / `lu_nnz` | FinFETs (`nnz_nl` OSDI) | CPU KLU (`NGSPICE_CUDSS=0`) | GPU `ngspice-cuda` (`T1 + L0-A`) | **Speedup (E2E / F+S)** | CPU vs. GPU Accuracy |
+|---|---:|---:|---:|---:|---:|---|
+| **`schematic`** *(R=0)* | `209` / `1.3k` | `86` (`99.5%`) | **`0.208 s`** | `0.745 s` *(forced)* | **`0.28×`** *(stays on CPU)* | `RMS = 13.3 µV` (`PASS`) |
+| **`small`** *(R+C+CC)* | `6.7k` / `0.96M` | `108` (`4.5%`) | `58.54 s` | **`2.00 s`** | **`29.3×`** / **`35.1×`** | `RMS = 72.6 µV` (`PASS`) |
+| **`medium`** *(R+C+CC)* | `14.2k` / `2.45M` | `108` (`2.1%`) | `198.30 s` | **`3.26 s`** | **`60.9×`** / **`69.1×`** | **`max\|dV\| = 7.79 µV` / `RMS = 1.30 µV`** |
+| **`large`** *(R+C+CC)* | `35.9k` / `6.26M` | `184` (`1.4%`) | *>1 h est.* | **`10.66 s`** | *GPU scaling* | StrongARM `0.700/0.000 V` (`PASS`) |
+| **`xlarge`** *(R+C+CC)* | `60.4k` / `12.0M` | `260` (`1.2%`) | *>3 h est.* | **`20.15 s`** | *GPU scaling* | StrongARM `0.700/0.000 V` (`PASS`) |
+
+Run with: `bash bench/asap7_osdi/setup_asap7_osdi.sh && NGSPICE_BIN=./install/bin/ngspice bash bench/asap7_osdi/run_asap7_bench.sh` (see [bench/asap7_osdi/README.md](bench/asap7_osdi/README.md)).
+
+</details>
+
+<details>
+<summary><b>3. Additional SKY130 Mixed-Signal PEX Circuits (PLL, 15-Level DSM, C-only, 1,024-pt FFT)</b></summary>
 
 | Circuit & Extraction Level | `N` / `nnz(A)` | CPU KLU (`ngspice-47`) | GPU `ngspice-cuda` (1× Ada) | **Tran Speedup** | Accuracy / Notes |
 |---|---:|---:|---:|---:|---|
@@ -88,7 +106,7 @@ Zero external PDK required (built-in `BSIM4` models + multi-layer `R+C+CC` meshe
 </details>
 
 <details>
-<summary><b>3. Anonymized Sub-100 nm Foundry CMOS PEX (Up to 1.31M Equations / 105× vs. CPU KLU)</b></summary>
+<summary><b>4. Anonymized Sub-100 nm Foundry CMOS PEX (Up to 1.31M Equations / 105× vs. CPU KLU)</b></summary>
 
 Evaluated on 1× Blackwell Max-Q 96 GB vs. 8-thread CPU baselines on EPYC (with default `NGSPICE_CUDSS_RESMIN=1e-3` stub guard on GPU):
 
@@ -104,7 +122,7 @@ Evaluated on 1× Blackwell Max-Q 96 GB vs. 8-thread CPU baselines on EPYC (with 
 </details>
 
 <details>
-<summary><b>4. Standalone Phase 2 Prototype: Broadband <code>.noise</code> / <code>.ac</code> Complex UBatch (<code>examples/noise_ubatch/</code>)</b></summary>
+<summary><b>5. Standalone Phase 2 Prototype: Broadband <code>.noise</code> / <code>.ac</code> Complex UBatch (<code>examples/noise_ubatch/</code>)</b></summary>
 
 Standalone `CUDA_C_64F` Uniform-Batch forward + adjoint (`TRANSPOSE`) prototype (`F = 200` frequencies, not yet integrated into the `ngspice` binary):
 - **SAR ADC Full-RC PEX (`N = 38k–42k`)**: CPU SPARSE 1.3 `69.76 s` → GPU **`0.365 s` cold (`191×`) / `0.239 s` steady (`292×`)**, Tellegen reciprocity `2.0 × 10⁻¹³`.
@@ -228,7 +246,7 @@ OMP_NUM_THREADS=8 PRESETS="schematic medium large" NGSPICE_BIN=./install/bin/ngs
 - `patches/ngspice-47-cuda-cudss.patch` — Unified diff against upstream `ngspice-47`
 - `src/` — `cudss_klu_hook.h` (cuDSS backend + Tier L0/L2), `cudss_t1_kernels.cu` (GPU assembly, linear caps, KCL-res Chord), `b4v5_simd8.cpp` (8-wide AVX-512F `BSIM4v5`)
 - `scripts/build_ngspice_cuda.sh` — One-command download, patch, and build script
-- `bench/` — PDK-free RC-PEX suite (`gen_pex_bench.py`, `verify_waveforms.py`, `run_bench.sh`) and path-bounded RCR reducer (`rcr_reduce.py`)
+- `bench/` — PDK-free RC-PEX suite (`gen_pex_bench.py`, `verify_waveforms.py`, `run_bench.sh`), open ASAP7 7nm FinFET OSDI suite (`bench/asap7_osdi/`), and path-bounded RCR reducer (`rcr_reduce.py`)
 - `examples/noise_ubatch/` — Standalone `.noise`/`.ac` Complex Uniform-Batch prototype
 - `docs/ROADMAP.md` — Development roadmap (Phases 0–3)
 
@@ -242,6 +260,7 @@ OMP_NUM_THREADS=8 PRESETS="schematic medium large" NGSPICE_BIN=./install/bin/ngs
 - **適用範囲（正直な前提）**: 小規模スケマは CPU KLU の方が速く、デフォルト（`NGSPICE_CUDSS_MIN_N=5000`）で自動 CPU 実行を維持します。劇的に速くなるのは、寄生抵抗・容量・カップリング容量が大量に含まれる **大規模 R+C+CC PEX 過渡解析**（`.op`/`.tran` + `.option klu`）です。
 - **主な実測成果（すべて 1 GPU 単体・チャンク分割ゼロ）**:
   - **PDK 不要ベンチ (`large`, 35.6k)**: **`69×`**（Ada） / **`62×`〜`80×`**（Blackwell、v0.4 オプトイン併用）
+  - **ASAP7 7nm FinFET (`BSIM-CMG 107.0` OSDI, `bench/asap7_osdi/`)**: `medium`（14.2k, `lu_nnz=2.45M`）で **`60.9×`**（`198.3 s → 3.26 s`, F+S **`69.1×`**, **`RMS = 1.30 µV`**, 760/760 反復一致）、`xlarge`（60.4k, `12.0M`）を **`20.2 s`** で完走
   - **SKY130 11-bit SAR — Design 1（Full R+C+CC, 38.3k, 256 点 FFT）**: **`40.2 分`**（RCR）／**`53.7 分`**（無改変）。推定 CPU `ngspice` KLU 比 **約 `72〜134×`**（無改変 `54〜100×`）、16T 商用高速並列 SPICE（`44.9 分`）比 **`1.12×`**（16T 標準比 `4.7×`）、**`256/256`（100%）が ±1 LSB 以内**（`9.06` vs. `9.08 bit`）
   - **SKY130 11-bit SAR — Design 2（高線形 63.8 dB, Hybrid RC-PEX, 33.5k, 256 点 FFT）**: **`58.4 分`**（無改変）／**`41.9 分`**（RCR）。推定 CPU `ngspice` KLU 比 **約 `8.4〜11.7×`**、16T 商用サインオフ比 **`1.80×`〜`2.51×`**、**`249/256`（97%）が 0 LSB 完全一致・`256/256`（100%）が ±1 LSB 以内**（`63.69〜63.76` vs. `63.78 dB`）
   - **SKY130 15-level SC-DSM（53.8k）**: CPU KLU 比 **`62×`**（`1,045 s → 16.8 s`）、8T 商用比 **`4.4×`**、誤差 `≤ 9.2 nV`
