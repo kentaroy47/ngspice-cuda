@@ -52,6 +52,35 @@ def parse_val(tok: str):
     return None
 
 
+def strip_inline_comment(line: str) -> str:
+    """Strip unquoted SPICE inline comments (';', '$ ', '//') without breaking {...} or '...'."""
+    in_sq = False
+    in_dq = False
+    brace = 0
+    n = len(line)
+    i = 0
+    while i < n:
+        ch = line[i]
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif not in_sq and not in_dq:
+            if ch == "{":
+                brace += 1
+            elif ch == "}" and brace > 0:
+                brace -= 1
+            elif brace == 0:
+                if ch == ";":
+                    return line[:i].rstrip()
+                if ch == "/" and i + 1 < n and line[i + 1] == "/":
+                    return line[:i].rstrip()
+                if ch == "$" and (i == 0 or line[i - 1].isspace()):
+                    return line[:i].rstrip()
+        i += 1
+    return line
+
+
 def join_continuations(lines):
     out = []
     for raw in lines:
@@ -60,19 +89,37 @@ def join_continuations(lines):
             prev = out[-1]
             # Never merge into comment lines
             if not prev.lstrip().startswith("*"):
-                out[-1] = prev + " " + s.lstrip()[1:].strip()
+                out[-1] = strip_inline_comment(prev) + " " + s.lstrip()[1:].strip()
                 continue
         out.append(s)
     return out
 
 
-def extract_referenced_nodes(line_lower: str):
+def extract_referenced_nodes(line_lower: str, include_bare_cmd: bool = False):
     refs = set()
     for m in NODE_EXPR_RE.finditer(line_lower):
         for part in m.group(1).split(","):
             nd = part.strip()
             if nd and nd not in ("0", "gnd", "gnd!"):
                 refs.add(nd)
+    if include_bare_cmd:
+        # Also protect bare node names in .save / .probe / .print / .ic / .nodeset / wrdata
+        # e.g. ".save clk out_0 out_last" or ".ic n1=1.8"
+        toks = re.sub(r"\s*=\s*", "=", line_lower).split()
+        cmd = toks[0] if toks else ""
+        start = 1
+        if cmd in (".probe", ".print") and len(toks) > 1 and toks[1] in ("tran", "dc", "ac", "noise"):
+            start = 2
+        for t in toks[start:]:
+            if t.startswith("@") or t.startswith("v(") or t.startswith("i("):
+                continue
+            if "=" in t:
+                lhs = t.split("=", 1)[0].strip()
+                if lhs and not lhs.startswith("v(") and lhs not in ("0", "gnd", "gnd!"):
+                    refs.add(lhs)
+            else:
+                if t not in ("0", "gnd", "gnd!", "all", "tran", "dc", "ac"):
+                    refs.add(t)
     return refs
 
 
@@ -82,77 +129,90 @@ def reduce_block(block_lines, port_nodes, r_short, r_path_max, tau_max, max_deg,
     other_lines = []
     protected = set(port_nodes)
     protected.update({"0", "gnd", "gnd!"})
+    orig_case = {}
     zero_c_stripped = 0
+
+    def reg_node(raw_nd: str) -> str:
+        low_nd = raw_nd.lower()
+        if low_nd not in orig_case:
+            orig_case[low_nd] = raw_nd
+        return low_nd
 
     for line in block_lines:
         s = line.strip()
         if not s or s.startswith("*"):
             other_lines.append(line)
             continue
-        low = s.lower()
-        toks = low.split()
+        clean = strip_inline_comment(s)
+        if not clean:
+            other_lines.append(line)
+            continue
+        norm_clean = re.sub(r"\s*=\s*", "=", clean)
+        raw_toks = norm_clean.split()
+        toks = [t.lower() for t in raw_toks]
+        low = norm_clean.lower()
         head = toks[0]
 
         if head.startswith("."):
-            # Protect any nodes mentioned in .ic / .nodeset / .save / .probe / .print
+            # Protect any nodes mentioned in .ic / .nodeset / .save / .probe / .print / .meas
             if any(head.startswith(p) for p in (".ic", ".nodeset", ".save", ".probe", ".print", ".meas")):
-                protected.update(extract_referenced_nodes(low))
+                protected.update(extract_referenced_nodes(low, include_bare_cmd=True))
             other_lines.append(line)
             continue
 
-        # Passive 2-terminal plain R or C (skip parameterized/behavioral/model-card R/C)
-        if head[0] == "r" and len(toks) == 4:
+        # Passive 2-terminal plain R or C (skip parameterized/behavioral/model-card/3-term R/C)
+        if head[0] == "r" and len(toks) == 4 and "=" not in toks[3]:
             val = parse_val(toks[3])
             if val is not None and val > 0.0:
-                res_list.append((toks[0], toks[1], toks[2], val))
+                n1 = reg_node(raw_toks[1])
+                n2 = reg_node(raw_toks[2])
+                res_list.append((toks[0], n1, n2, val))
                 continue
-        elif head[0] == "c" and len(toks) == 4:
+        elif head[0] == "c" and len(toks) == 4 and "=" not in toks[3]:
             val = parse_val(toks[3])
             if val is not None and val >= 0.0:
                 if strip_zero_c and val == 0.0:
                     zero_c_stripped += 1
                     continue
-                cap_list.append((toks[0], toks[1], toks[2], val))
+                n1 = reg_node(raw_toks[1])
+                n2 = reg_node(raw_toks[2])
+                cap_list.append((toks[0], n1, n2, val))
                 continue
 
-        # Any other element (MOS, diode, B/E/F/G/H/V/I/X/L/K/non-simple R/C): protect all its nodes!
+        # Any other element (M, N [OSDI], Q, J, Z, D, V, I, L, K, B, E, F, G, H, S, W, T, O, U, Y, P, A, X,
+        # or parameterized/model/3-terminal R/C): protect ALL positional tokens before params/expressions!
         other_lines.append(line)
-        protected.update(extract_referenced_nodes(low))
-        t0 = head[0]
-        if t0 == "m":
-            for nd in toks[1:5]:
-                protected.add(nd)
-        elif t0 in ("q", "j", "z"):
-            for nd in toks[1:4]:
-                protected.add(nd)
-        elif t0 in ("d", "v", "i", "l", "r", "c", "b"):
-            for nd in toks[1:3]:
-                protected.add(nd)
-        elif t0 in ("e", "g"):
-            for nd in toks[1:5]:
-                if "=" not in nd and not nd.startswith("{"):
-                    protected.add(nd)
-        elif t0 in ("f", "h"):
-            for nd in toks[1:3]:
-                protected.add(nd)
-        elif t0 == "x":
-            # Subcircuit call: protect all tokens before subckt-name/params
-            for nd in toks[1:-1]:
-                if "=" in nd:
-                    break
-                protected.add(nd)
-
-    if not res_list:
-        return block_lines, {
-            "r_in": 0, "c_in": len(cap_list) + zero_c_stripped,
-            "r_out": 0, "c_out": len(cap_list),
-            "zero_c_stripped": zero_c_stripped,
-            "short_merged": 0, "ticer_elim": 0, "c_tot_in": 0.0, "c_tot_out": 0.0,
-        }
+        protected.update(extract_referenced_nodes(low, include_bare_cmd=False))
+        for raw_nd, nd in zip(raw_toks[1:], toks[1:]):
+            if "=" in nd or nd == "params:" or nd.startswith("{") or nd.startswith("'") or nd.startswith('"'):
+                break
+            reg_node(raw_nd)
+            protected.add(nd)
 
     c_tot_in = sum(v for _, _, _, v in cap_list)
     r_in_cnt = len(res_list)
     c_in_cnt = len(cap_list) + zero_c_stripped
+
+    if not res_list:
+        if zero_c_stripped == 0:
+            return block_lines, {
+                "r_in": 0, "c_in": c_in_cnt,
+                "r_out": 0, "c_out": len(cap_list),
+                "zero_c_stripped": 0,
+                "short_merged": 0, "ticer_elim": 0,
+                "c_tot_in": c_tot_in, "c_tot_out": c_tot_in,
+            }
+        # Emit C-only block with C == 0 stripped cleanly
+        out_c = list(other_lines)
+        for cname, n1, n2, cval in cap_list:
+            out_c.append(f"{cname} {orig_case.get(n1, n1)} {orig_case.get(n2, n2)} {cval:.10g}")
+        return out_c, {
+            "r_in": 0, "c_in": c_in_cnt,
+            "r_out": 0, "c_out": len(cap_list),
+            "zero_c_stripped": zero_c_stripped,
+            "short_merged": 0, "ticer_elim": 0,
+            "c_tot_in": c_tot_in, "c_tot_out": c_tot_in,
+        }
 
     # --- Stage 1: Path-Bounded Short-R Union-Find Contraction ---
     parent = {}
@@ -310,7 +370,7 @@ def reduce_block(block_lines, port_nodes, r_short, r_path_max, tau_max, max_deg,
                 continue
             seen_r.add(key)
             r_idx += 1
-            out_lines.append(f"r_rcr_{r_idx} {u} {v} {1.0 / gval:.10g}")
+            out_lines.append(f"r_rcr_{r_idx} {orig_case.get(u, u)} {orig_case.get(v, v)} {1.0 / gval:.10g}")
 
     c_idx = 0
     c_tot_out = 0.0
@@ -325,7 +385,7 @@ def reduce_block(block_lines, port_nodes, r_short, r_path_max, tau_max, max_deg,
             seen_c.add(key)
             c_idx += 1
             c_tot_out += cval
-            out_lines.append(f"c_rcr_{c_idx} {u} {v} {cval:.10g}")
+            out_lines.append(f"c_rcr_{c_idx} {orig_case.get(u, u)} {orig_case.get(v, v)} {cval:.10g}")
 
     stats = {
         "r_in": r_in_cnt, "c_in": c_in_cnt,

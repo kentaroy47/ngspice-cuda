@@ -6,11 +6,10 @@
 
 `ngspice-cuda` is a drop-in CUDA sparse direct solver backend and host-overhead patchset for mainline [ngspice-47](https://ngspice.sourceforge.io/). It keeps `ngspice`'s exact analytical compact models (`BSIM4`, `OSDI`, `XSPICE`) untouched while offloading sparse LU factorization and linear passive `R`/`C` assembly of large post-layout parasitic networks to NVIDIA GPUs in IEEE-754 **FP64**.
 
-**What's New in v0.4:**
-- **Drop-In Exact by Default (`NGSPICE_CUDSS=1`)**: Tier-1 GPU linear passives + GPU-resident linear caps (`L0-A`) + parallel CSR MOS gather (`L0-B`) + native `C(V)` polycaps (`L0-D`) + pure `AVX512F+FMA` 8-wide FP64 `BSIM4v5` (`L1-B2`) + exact `C == 0` stripping. Matches CPU KLU out of the box.
-- **Opt-In High-Throughput 1-GPU Profile**: Fixed-Point LTE (`-55%` rejected steps), Gear-2 quadratic predictor, SPICE-relative GPU KCL-residual-gated Chord-Newton, and a path-bounded passive RCR reducer (`bench/rcr_reduce.py`, `ΔC/C ~ 10⁻¹⁴`).
+**What's New in v0.4.1 (Hardening & Portability Release):**
+- **Drop-In Exact by Default (`NGSPICE_CUDSS=1`)**: Tier-1 GPU linear passives + GPU-resident linear caps (`L0-A`) + parallel CSR MOS gather (`L0-B`) + native `C(V)` polycaps (`L0-D`, preserving pre-`{` `m=`/`tc1=`/model tokens) + runtime-CPUID-guarded `AVX512F+FMA` 8-wide FP64 `BSIM4v5` (`L1-B2`, safe on `-march=x86-64-v3` cluster builds) + exact `C == 0` stripping.
+- **Hardened Mid-Transient Safety & KCL Residual Gate**: `if_setparam()` cache-generation invalidation + GPU capacitor charge sync on `stop → alter → resume`; translation-invariant branch current scaling and `vntol` KVL floor in GPU Chord KCL check; permanent `CUDSS_PIVOT_AUTO` latch on `PIVOT_NONE` singular recovery; breakpoint reset for `GEAR_PRED`; universal multi-terminal/OSDI/bare-node protection in `bench/rcr_reduce.py`; zero-config PyPI wheel (`cu12`/`cu13`) linking in `scripts/build_ngspice_cuda.sh`.
 - **Single-GPU Continuous Milestone**: Beats 16-thread Commercial High-Perf Parallel SPICE on **1 single GPU with zero chunking** across two SKY130 11-bit SAR PEX designs (up to **10.3-bit / 63.8 dB SNDR**, `256/256` cycles within `±1 LSB`).
-- **Hardened & Portable**: Multi-run / temperature-sweep cache-generation safety, verified stock non-CUDA build (`--enable-klu --enable-openmp`), and CPU/headless `RESMIN` guard.
 
 *(GPU acceleration targets `.op` and `.tran` with `.option klu`. `.ac` uses CPU KLU; `.noise` uses CPU SPARSE 1.3 — see the standalone `.noise` GPU prototype below.)*
 
@@ -138,11 +137,10 @@ Add `.option klu` (and `.option rshunt=1e12` for floating PEX cap nodes). Cap `O
 # 1. Default Drop-In Exact Mode (matches CPU KLU waveform-for-waveform):
 OMP_NUM_THREADS=8 NGSPICE_CUDSS=1 ./install/bin/ngspice -b your_pex_deck.cir
 
-# 2. v0.4 High-Throughput 1-GPU Profile (used for the 256-pt SAR FFT benchmarks above):
+# 2. High-Throughput 1-GPU Profile (used for the 256-pt SAR FFT benchmarks above):
 OMP_NUM_THREADS=8 NGSPICE_CUDSS=1 \
   NGSPICE_CUDSS_SMART_LTE=1 NGSPICE_CUDSS_GEAR_PRED=1 \
   NGSPICE_CUDSS_PIVOT_TYPE=1 NGSPICE_CUDSS_CHORD=2 \
-  NGSPICE_CUDSS_CHORD_JTOL=0.60 NGSPICE_CUDSS_CHORD_AG0TOL=0.40 NGSPICE_CUDSS_CHORD_MAXIT=8 \
   ./install/bin/ngspice -b your_pex_deck.cir
 
 # 3. Optional Path-Bounded Passive RCR Reducer (conserves C_tot to ~1e-14):
@@ -206,10 +204,10 @@ OMP_NUM_THREADS=8 PRESETS="schematic medium large" NGSPICE_BIN=./install/bin/ngs
 | `NGSPICE_CUDSS_T1_OVERLAP` | `1` | Tier L0-C GPU linear-RC pre-assembly overlapped with CPU device load |
 | `NGSPICE_NATIVE_POLYCAP` | `1` | Tier L0-D native `C(V)` polynomial capacitor lowering during parse |
 | `NGSPICE_BSIM4_SIMD8` | `1` | Tier L1-B2 8-wide pure `AVX512F+FMA` `BSIM4v5` engine (`_VERIFY=1` diffs scalar) |
-| `NGSPICE_CUDSS_CHORD_JTOL` | `0.50` | Chord relative Jacobian drift threshold (v0.4 FFT profile uses `0.60`) |
+| `NGSPICE_CUDSS_CHORD_JTOL` | `0.60` | Chord relative Jacobian drift threshold |
 | `NGSPICE_CUDSS_CHORD_JFLOOR` | `3e-5` | Chord conductance floor in Siemens |
-| `NGSPICE_CUDSS_CHORD_AG0TOL` | `0.35` | Chord `ag0` timestep-ratio threshold (v0.4 FFT profile uses `0.40`) |
-| `NGSPICE_CUDSS_CHORD_MAXIT` | `6` | Max NR iteration index eligible for Chord skip (v0.4 FFT profile uses `8`) |
+| `NGSPICE_CUDSS_CHORD_AG0TOL` | `0.40` | Chord `ag0` timestep-ratio threshold |
+| `NGSPICE_CUDSS_CHORD_MAXIT` | `8` | Max NR iteration index eligible for Chord skip |
 | `NGSPICE_CUDSS_CHORD_RTOL` | `1.0` | Normalized GPU KCL residual gate threshold |
 | `NGSPICE_CUDSS_ALG` | `default` | Reordering: `default` (Nested Dissection), `nd`, `amd`, `btf`, `colamd` |
 | `NGSPICE_CUDSS_DEVICE` | `0` | CUDA GPU index |

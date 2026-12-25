@@ -457,7 +457,11 @@ struct B4v5Simd8Plan {
     ~B4v5Simd8Plan() { clear(); }
 };
 
-static B4v5Simd8Plan g_plan;
+static B4v5Simd8Plan &b4v5_get_plan() {
+    static B4v5Simd8Plan plan;
+    return plan;
+}
+#define g_plan (b4v5_get_plan())
 static int g_simd8_en = -1;
 static int g_simd8_verify = -1;
 static int g_simd8_verify_cnt = 0;
@@ -1510,7 +1514,7 @@ static int eval_chunk_simd8_tpl(const B4v5Simd8Chunk * __restrict__ c, CKTcircui
         dVdseff_dVd = v8_sel(m_ge, dVdsat_dVd - v8d(0.5) * (dT1_d + dT2_d), dVdsat_dVd * T5 + T6 * (dT2_d - dT1_d));
         dVdseff_dVb = v8_sel(m_ge, dVdsat_dVb - v8d(0.5) * (dT1_b + dT2_b), dVdsat_dVb * T5 + T6 * (dT2_b - dT1_b));
         __mmask8 m_z = (Vds == v8d(0.0));
-        Vdseff      = v8_sel(m_z, v8d(0.0), v8_min(Vdseff, Vds));
+        Vdseff      = v8_sel(m_z, v8d(0.0), v8_min(Vds, Vdseff));
         dVdseff_dVg = v8_sel(m_z, v8d(0.0), dVdseff_dVg);
         dVdseff_dVb = v8_sel(m_z, v8d(0.0), dVdseff_dVb);
     }
@@ -2498,7 +2502,7 @@ static int eval_chunk_simd8_tpl(const B4v5Simd8Chunk * __restrict__ c, CKTcircui
     v8d gcbbb = -(gcbdb + gcbgb + gcbsb);
 
     /* 29. Store states & run NIintegrate + store instance fields for convTest */
-    alignas(64) double a_von[8], a_cd[8], a_gm[8], a_gds[8], a_gmb[8];
+    alignas(64) double a_von[8], a_vdsat[8], a_cd[8], a_gm[8], a_gds[8], a_gmb[8];
     alignas(64) double a_cbs[8], a_gbs[8], a_cbd[8], a_gbd[8];
     alignas(64) double a_csub[8], a_gbgs[8], a_gbds[8], a_gbbs[8];
     alignas(64) double a_qg[8], a_qd[8], a_qb[8], a_qs[8], a_qbs[8], a_qbd[8];
@@ -2512,7 +2516,7 @@ static int eval_chunk_simd8_tpl(const B4v5Simd8Chunk * __restrict__ c, CKTcircui
     alignas(64) double a_Igs[8], a_gIgsg[8], a_gIgss[8], a_Igd[8], a_gIgdg[8], a_gIgdd[8];
     alignas(64) double a_Igb[8], a_gIgbg[8], a_gIgbd[8], a_gIgbs[8], a_gIgbb[8];
 
-    Vth.store(a_von); cdrain.store(a_cd); Gm.store(a_gm); Gds.store(a_gds); Gmb.store(a_gmb);
+    Vth.store(a_von); Vdsat.store(a_vdsat); cdrain.store(a_cd); Gm.store(a_gm); Gds.store(a_gds); Gmb.store(a_gmb);
     cbs.store(a_cbs); gbs.store(a_gbs); cbd.store(a_cbd); gbd.store(a_gbd);
     Isub.store(a_csub); Gbg.store(a_gbgs); Gbd.store(a_gbds); Gbb.store(a_gbbs);
     qg_st.store(a_qg); qd_st.store(a_qd); qb_st.store(a_qb); qs_st.store(a_qs);
@@ -2544,9 +2548,11 @@ static int eval_chunk_simd8_tpl(const B4v5Simd8Chunk * __restrict__ c, CKTcircui
     const double ni_ag2 = ckt->CKTag[2];
     for (int l = 0; l < 8; ++l) {
         BSIM4v5instance *h = c->inst[l];
-        h->BSIM4v5mode = ((m_fwd >> l) & 1) ? 1 : -1;
-        h->BSIM4v5von  = a_von[l];
-        h->BSIM4v5cd   = a_cd[l];
+        h->BSIM4v5mode  = ((m_fwd >> l) & 1) ? 1 : -1;
+        h->BSIM4v5von   = a_von[l];
+        h->BSIM4v5vdsat = a_vdsat[l];
+        h->BSIM4v5qgate = a_qg[l];
+        h->BSIM4v5cd    = a_cd[l];
         h->BSIM4v5gm   = a_gm[l];
         h->BSIM4v5gds  = a_gds[l];
         h->BSIM4v5gmbs = a_gmb[l];
@@ -2951,7 +2957,7 @@ static void verify_chunk_against_scalar(const B4v5Simd8Chunk *c, CKTcircuit *ckt
 
 } /* anonymous namespace */
 
-extern "C" int BSIM4v5_simd8_load_omp_only(GENmodel *inModel, CKTcircuit *ckt) {
+static __attribute__((noinline)) int BSIM4v5_simd8_load_omp_only_avx512(GENmodel *inModel, CKTcircuit *ckt) {
     b4v5_simd8_init_env();
     if (!g_simd8_en) return -1;
     if (!(ckt->CKTmode & MODETRAN)) return -1;
@@ -3005,6 +3011,22 @@ extern "C" int BSIM4v5_simd8_load_omp_only(GENmodel *inModel, CKTcircuit *ckt) {
         }
     }
     return error;
+}
+
+extern "C"
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+__attribute__((target("no-avx512f,no-avx512dq,no-avx512bw,no-avx512vl")))
+#endif
+int BSIM4v5_simd8_load_omp_only(GENmodel *inModel, CKTcircuit *ckt) {
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    static int cpu_ok = -1;
+    if (cpu_ok < 0) {
+        __builtin_cpu_init();
+        cpu_ok = (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("fma")) ? 1 : 0;
+    }
+    if (!cpu_ok) return -1;
+#endif
+    return BSIM4v5_simd8_load_omp_only_avx512(inModel, ckt);
 }
 
 #else

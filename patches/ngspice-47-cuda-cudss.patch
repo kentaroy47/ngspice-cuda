@@ -437,22 +437,50 @@
  static void inp_compat(struct card *card)
  {
      char *str_ptr, *cut_line, *title_tok, *node1, *node2;
-@@ -6950,6 +7380,24 @@
+@@ -6919,6 +7349,7 @@
+             }
+             /* Find equation, starts with '{', till end of line */
+             str_ptr = strchr(cut_line, '{');
++            const char *eq_open = str_ptr;
+             if (str_ptr == NULL) {
+                 fprintf(stderr, "ERROR: mal formed capacitor instance C: %s\n", curr_line);
+                 fprintf(stderr, "    in line no. %d of file %s\n", card->linenum_orig, card->linesource);
+@@ -6950,6 +7381,44 @@
                      card = insert_new_line(card, ckt_array[i], (int)i + 1, currlinenumber, card->linesource);
                  }
              } else {                       /* capacitance formulation */
 +                char *pc_c0 = NULL, *pc_vc1 = NULL, *pc_vc2 = NULL;
 +                if (inp_try_extract_poly_cap(equation, node1, node2, &pc_c0, &pc_vc1, &pc_vc2)) {
 +                    /* Tier L0-D: Lower directly to native Capacitor (vc1, vc2) - 0 extra nodes, 0 ASRC!
-+                     * If c0 contains 'temper', emit named 'c={...}' so inp_temper_compat + inp_parse_temper
-+                     * can extract and alter parameter 'c' cleanly before vc1=/vc2=. */
++                     * Preserve any pre-'{' tokens (model name, m=..., tc1=..., etc.) cleanly. */
++                    const char *pre_start = cut_line;
++                    while (*pre_start && isspace((unsigned char) *pre_start)) pre_start++;
++                    const char *pre_end = eq_open;
++                    while (pre_end > pre_start && isspace((unsigned char) pre_end[-1])) pre_end--;
++                    if (pre_end > pre_start && pre_end[-1] == '=') {
++                        const char *p2 = pre_end - 1;
++                        while (p2 > pre_start && isspace((unsigned char) p2[-1])) p2--;
++                        if (p2 > pre_start && (p2[-1] == 'c' || p2[-1] == 'C') &&
++                            (p2 - 1 == pre_start || isspace((unsigned char) p2[-2]))) {
++                            pre_end = p2 - 1;
++                            while (pre_end > pre_start && isspace((unsigned char) pre_end[-1])) pre_end--;
++                        }
++                    }
++                    int pre_len = (int) (pre_end - pre_start);
 +                    const char *tail = (str_ptr != NULL) ? str_ptr : "";
 +                    int has_temper = (search_identifier(pc_c0, "temper", pc_c0) != NULL);
-+                    char *native_line = has_temper
-+                        ? tprintf("%s %s %s c={%s} vc1={%s} vc2={%s}%s",
-+                                  title_tok, node1, node2, pc_c0, pc_vc1, pc_vc2, tail)
-+                        : tprintf("%s %s %s {%s} vc1={%s} vc2={%s}%s",
-+                                  title_tok, node1, node2, pc_c0, pc_vc1, pc_vc2, tail);
++                    char *native_line;
++                    if (pre_len > 0) {
++                        native_line = tprintf("%s %s %s %.*s c={%s} vc1={%s} vc2={%s}%s",
++                                              title_tok, node1, node2, pre_len, pre_start,
++                                              pc_c0, pc_vc1, pc_vc2, tail);
++                    } else if (has_temper) {
++                        native_line = tprintf("%s %s %s c={%s} vc1={%s} vc2={%s}%s",
++                                              title_tok, node1, node2, pc_c0, pc_vc1, pc_vc2, tail);
++                    } else {
++                        native_line = tprintf("%s %s %s {%s} vc1={%s} vc2={%s}%s",
++                                              title_tok, node1, node2, pc_c0, pc_vc1, pc_vc2, tail);
++                    }
 +                    tfree(card->line);
 +                    card->line = native_line;
 +                    tfree(pc_c0);
@@ -462,7 +490,7 @@
  #if (0)
                  // Exxx  n-aux 0  n2 n1  1
                  ckt_array[0] = tprintf("e%s %s_int1 0 %s %s %s", title_tok,
-@@ -6988,6 +7436,7 @@
+@@ -6988,6 +7457,7 @@
                      card = insert_new_line(card, ckt_array[i], (int)i + 1, currlinenumber, card->linesource);
                  }
  #endif
@@ -470,6 +498,16 @@
              }
              tfree(tcrstr);
              tfree(mstr);
+--- a/src/frontend/spiceif.c
++++ b/src/frontend/spiceif.c
+@@ -969,6 +969,7 @@
+         dev = NULL;
+     }
+     doset(ckt, typecode, dev, mod, opt, val);
++    ngspice_ckt_bump_cache_gen();
+ 
+     /* Call to CKTtemp(ckt) will be invoked here only by 'altermod' commands,
+        to set internal model parameters pParam of each instance for immediate use,
 --- a/src/include/ngspice/cktdefs.h
 +++ b/src/include/ngspice/cktdefs.h
 @@ -158,6 +158,8 @@
@@ -501,7 +539,7 @@
      struct sKluLinkedListCOO *next ;
  } KluLinkedListCOO ;
  
-@@ -986,6 +987,33 @@
+@@ -986,6 +987,35 @@
      double *KLUmatrixTrashCOO ;                     /* KLU COO Trash Pointer for Ground Node not Stored in the Matrix */
      double **KLUmatrixDiag ;                        /* KLU pointer to diagonal element to perform Gmin */
      unsigned int KLUloadDiagGmin:1 ;                /* KLU flag to load Diag Gmin */
@@ -516,6 +554,7 @@
 +    int CUDSS_t1_cap_id ;                           /* Cached DEVices[] index for Capacitor (-1 if none) */
 +    double CUDSS_t1_ag0 ;                           /* CKTag[0] for current T1 GPU assembly */
 +    double CUDSS_t1_temp ;                          /* CKTtemp when templates were built */
++    unsigned long long CUDSS_t1_gen ;               /* ngspice_ckt_cache_gen() when templates were built */
 +    void *CUDSS_t1_cap_soa ;                        /* Opaque T1 flat SoA CAP cache */
 +    void (*CUDSS_t1_cap_soa_free)(void *) ;         /* Destructor callback (avoids libcap link in ngmultidec) */
 +    int CUDSS_t1_gpucap_active ;                    /* Tier L0-A: 1 if GPU linear-cap RHS & CAPtrunc active */
@@ -527,6 +566,7 @@
 +    int CUDSS_chord_res_fail ;                      /* Tier L2-A: 1 if GPU KCL residual exceeded tol on Chord solve */
 +    double CUDSS_chord_abstol ;                     /* Tier L2-A: CKT abstol for GPU KCL residual gate */
 +    double CUDSS_chord_reltol ;                     /* Tier L2-A: CKT reltol for GPU KCL residual gate */
++    double CUDSS_chord_vntol ;                      /* Tier L2-A: CKT vntol for KVL rows in GPU residual gate */
 +    const double *CUDSS_chord_vprev ;               /* Tier L2-A: 1-based CKTrhsOld for exact (A_fac-A_cur)*V_k */
 +    int CUDSS_gear_pred_active ;                    /* Tier L2-B: 1 when CKTrhsOld holds Gear-2 predicted V on MODEINITPRED */
 +    double *CUDSS_pred_sol[3] ;                     /* Tier L2-B: converged voltage history for Gear-2 prediction */
@@ -535,7 +575,7 @@
  
  #ifdef CIDER
      int *KLUmatrixColCOOforCIDER ;             /* KLU Col Index for COO storage (for CIDER) */
-@@ -996,6 +1024,24 @@
+@@ -996,6 +1026,25 @@
  
  } KLUmatrix ;
  
@@ -543,6 +583,7 @@
 +int ngspice_cudss_t1_enabled (void) ;
 +int ngspice_cudss_t1_gpucap_enabled (void) ;
 +int cudss_klu_t1_setup_templates (KLUmatrix *km, const double *gconst_ax, const double *clin_ax) ;
++void cudss_klu_t1_set_volt_mask (KLUmatrix *km, const unsigned char *is_volt_1based, int size) ;
 +void cudss_klu_t1_zero_nl (KLUmatrix *km) ;
 +int cudss_klu_t1_gpucap_setup (KLUmatrix *km, int n_caps, const int *pos, const int *neg,
 +                               const int *qcap, const double *capac, const double *m_arr) ;
@@ -572,7 +613,7 @@
  
  static int
  CircuitIsDigital (void)
-@@ -43,8 +46,285 @@
+@@ -43,8 +46,295 @@
      unsigned int col ;
      double *pointer ;
      unsigned int group ;
@@ -633,6 +674,16 @@
 +#else
 +    (void) km ; (void) gconst_ax ; (void) clin_ax ;
 +    return -1 ;
++#endif
++}
++
++void
++cudss_klu_t1_set_volt_mask (KLUmatrix *km, const unsigned char *is_volt_1based, int size)
++{
++#ifdef NGSPICE_CUDSS
++    cudss_klu_t1_set_volt_mask_impl (km, is_volt_1based, size) ;
++#else
++    (void) km ; (void) is_volt_1based ; (void) size ;
 +#endif
 +}
 +
@@ -858,7 +909,7 @@
  static int
  CompareRow (const void *a, const void *b)
  {
-@@ -179,6 +459,7 @@
+@@ -179,6 +469,7 @@
          MatrixCOO [i].col = temp->col ;
          MatrixCOO [i].pointer = temp->pointer ;
          MatrixCOO [i].group = 0 ;
@@ -866,7 +917,7 @@
          current = temp ;
          temp = temp->next ;
          free (current->pointer) ; // We need only the memory address, we don't need to access it
-@@ -288,6 +569,14 @@
+@@ -288,6 +579,14 @@
      Matrix->SMPkluMatrix->KLUmatrixAxComplex = (double *) malloc (2 * Matrix->SMPkluMatrix->KLUmatrixNZ * sizeof (double)) ;
      Matrix->SMPkluMatrix->KLUmatrixIntermediate = (double *) malloc (Matrix->SMPkluMatrix->KLUmatrixN * sizeof (double)) ;
      Matrix->SMPkluMatrix->KLUmatrixIntermediateComplex = (double *) malloc (2 * Matrix->SMPkluMatrix->KLUmatrixN * sizeof (double)) ;
@@ -881,7 +932,7 @@
  
      /* Copy back the Matrix in partial CSC */
      for (i = 0, current_group = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ ; i++)
-@@ -298,6 +587,7 @@
+@@ -298,6 +597,7 @@
  
          Ap_COO [current_group] = MatrixCOO [i].col ;
          Matrix->SMPkluMatrix->KLUmatrixAi [current_group] = (int)MatrixCOO [i].row ;
@@ -889,7 +940,7 @@
          Matrix->SMPkluMatrix->KLUmatrixBindStructCOO [i].COO = MatrixCOO [i].pointer ;
          Matrix->SMPkluMatrix->KLUmatrixBindStructCOO [i].CSC = &(Matrix->SMPkluMatrix->KLUmatrixAx [current_group]) ;
          Matrix->SMPkluMatrix->KLUmatrixBindStructCOO [i].CSC_Complex = &(Matrix->SMPkluMatrix->KLUmatrixAxComplex [2 * current_group]) ;
-@@ -427,6 +717,10 @@
+@@ -427,6 +727,10 @@
              temp->row = (unsigned int)Row ;
              temp->col = (unsigned int)Col ;
              temp->pointer = (double *) malloc (sizeof (double)) ;
@@ -900,7 +951,7 @@
              temp->next = Matrix->SMPkluMatrix->KLUmatrixLinkedListCOO ;
              Matrix->SMPkluMatrix->KLUmatrixLinkedListCOO = temp ;
              Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ++ ;
-@@ -584,6 +878,18 @@
+@@ -584,6 +888,18 @@
            return 0 ;
          }
  
@@ -919,7 +970,7 @@
          if (Matrix->SMPkluMatrix->KLUloadDiagGmin) {
              LoadGmin_CSC (Matrix->SMPkluMatrix->KLUmatrixDiag, Matrix->SMPkluMatrix->KLUmatrixN, Gmin) ;
          }
-@@ -709,6 +1015,12 @@
+@@ -709,6 +1025,12 @@
  
          Matrix->SMPkluMatrix->KLUmatrixCommon->tol = PivRel ;
  
@@ -932,7 +983,7 @@
          if (Matrix->SMPkluMatrix->KLUmatrixNumeric != NULL) {
              klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
          }
-@@ -763,10 +1075,27 @@
+@@ -763,10 +1085,27 @@
            return 0 ;
          }
  
@@ -961,7 +1012,7 @@
  
          if (Matrix->SMPkluMatrix->KLUmatrixNumeric != NULL) {
              klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
-@@ -969,12 +1298,22 @@
+@@ -969,12 +1308,22 @@
            return ;
          }
  
@@ -987,7 +1038,7 @@
          ret = klu_solve (Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumeric, (int)Matrix->SMPkluMatrix->KLUmatrixN, 1,
                           Matrix->SMPkluMatrix->KLUmatrixIntermediate, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
  
-@@ -1003,13 +1342,19 @@
+@@ -1003,13 +1352,19 @@
              }
          }
  
@@ -1013,7 +1064,7 @@
              }
          }
      } else {
-@@ -1111,6 +1456,34 @@
+@@ -1111,6 +1466,36 @@
  //        Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingOldToNew = NULL ;
          Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld = NULL ;
          Matrix->SMPkluMatrix->KLUmatrixDiag = NULL ;
@@ -1027,6 +1078,7 @@
 +        Matrix->SMPkluMatrix->CUDSS_t1_cap_id = -1 ;
 +        Matrix->SMPkluMatrix->CUDSS_t1_ag0 = 0.0 ;
 +        Matrix->SMPkluMatrix->CUDSS_t1_temp = -1e30 ;
++        Matrix->SMPkluMatrix->CUDSS_t1_gen = 0 ;
 +        Matrix->SMPkluMatrix->CUDSS_t1_cap_soa = NULL ;
 +        Matrix->SMPkluMatrix->CUDSS_t1_cap_soa_free = NULL ;
 +        Matrix->SMPkluMatrix->CUDSS_t1_gpucap_active = 0 ;
@@ -1038,6 +1090,7 @@
 +        Matrix->SMPkluMatrix->CUDSS_chord_res_fail = 0 ;
 +        Matrix->SMPkluMatrix->CUDSS_chord_abstol = 1e-12 ;
 +        Matrix->SMPkluMatrix->CUDSS_chord_reltol = 1e-3 ;
++        Matrix->SMPkluMatrix->CUDSS_chord_vntol = 1e-6 ;
 +        Matrix->SMPkluMatrix->CUDSS_chord_vprev = NULL ;
 +        Matrix->SMPkluMatrix->CUDSS_gear_pred_active = 0 ;
 +        Matrix->SMPkluMatrix->CUDSS_pred_sol[0] = NULL ;
@@ -1048,7 +1101,7 @@
  
          /* Initialize the KLU Common Data Structure */
          klu_defaults (Matrix->SMPkluMatrix->KLUmatrixCommon) ;
-@@ -1156,6 +1529,34 @@
+@@ -1156,6 +1541,36 @@
          Matrix->SMPkluMatrix->KLUmatrixValueComplexCOOforCIDER = NULL ;
  
          Matrix->SMPkluMatrix->KLUmatrixDiag = NULL ;
@@ -1062,6 +1115,7 @@
 +        Matrix->SMPkluMatrix->CUDSS_t1_cap_id = -1 ;
 +        Matrix->SMPkluMatrix->CUDSS_t1_ag0 = 0.0 ;
 +        Matrix->SMPkluMatrix->CUDSS_t1_temp = -1e30 ;
++        Matrix->SMPkluMatrix->CUDSS_t1_gen = 0 ;
 +        Matrix->SMPkluMatrix->CUDSS_t1_cap_soa = NULL ;
 +        Matrix->SMPkluMatrix->CUDSS_t1_cap_soa_free = NULL ;
 +        Matrix->SMPkluMatrix->CUDSS_t1_gpucap_active = 0 ;
@@ -1073,6 +1127,7 @@
 +        Matrix->SMPkluMatrix->CUDSS_chord_res_fail = 0 ;
 +        Matrix->SMPkluMatrix->CUDSS_chord_abstol = 1e-12 ;
 +        Matrix->SMPkluMatrix->CUDSS_chord_reltol = 1e-3 ;
++        Matrix->SMPkluMatrix->CUDSS_chord_vntol = 1e-6 ;
 +        Matrix->SMPkluMatrix->CUDSS_chord_vprev = NULL ;
 +        Matrix->SMPkluMatrix->CUDSS_gear_pred_active = 0 ;
 +        Matrix->SMPkluMatrix->CUDSS_pred_sol[0] = NULL ;
@@ -1083,7 +1138,7 @@
  
          /* Initialize the KLU Common Data Structure */
          klu_defaults (Matrix->SMPkluMatrix->KLUmatrixCommon) ;
-@@ -1190,6 +1591,26 @@
+@@ -1190,6 +1605,26 @@
  {
      if (Matrix->CKTkluMODE)
      {
@@ -1110,7 +1165,7 @@
          klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
          klu_free_symbolic (&(Matrix->SMPkluMatrix->KLUmatrixSymbolic), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
          free (Matrix->SMPkluMatrix->KLUmatrixAp) ;
-@@ -1226,6 +1647,26 @@
+@@ -1226,6 +1661,26 @@
  {
      if (Matrix->CKTkluMODE)
      {
@@ -1137,7 +1192,7 @@
          klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
          klu_free_symbolic (&(Matrix->SMPkluMatrix->KLUmatrixSymbolic), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
          free (Matrix->SMPkluMatrix->KLUmatrixAp) ;
-@@ -1269,6 +1710,16 @@
+@@ -1269,6 +1724,16 @@
            return 0 ;
          }
  
@@ -1205,7 +1260,7 @@
          new =  ckt->CKTrhs [i] ;
 --- a/src/maths/ni/niiter.c
 +++ b/src/maths/ni/niiter.c
-@@ -150,6 +150,20 @@
+@@ -150,6 +150,21 @@
  #ifdef KLU
                  if (ckt->CKTkluMODE) {
                      ckt->CKTmatrix->SMPkluMatrix->KLUloadDiagGmin = 1 ;
@@ -1222,11 +1277,12 @@
 +                    ckt->CKTmatrix->SMPkluMatrix->CUDSS_chord_res_fail = 0;
 +                    ckt->CKTmatrix->SMPkluMatrix->CUDSS_chord_abstol = ckt->CKTabstol;
 +                    ckt->CKTmatrix->SMPkluMatrix->CUDSS_chord_reltol = ckt->CKTreltol;
++                    ckt->CKTmatrix->SMPkluMatrix->CUDSS_chord_vntol  = ckt->CKTvoltTol;
 +                    ckt->CKTmatrix->SMPkluMatrix->CUDSS_chord_vprev = ckt->CKTrhsOld;
                  }
  #endif
  
-@@ -244,11 +258,18 @@
+@@ -244,11 +259,18 @@
  
              /* moved it to here as if xspice is included then CKTload changes
                 CKTnumStates the first time it is run */
@@ -1250,7 +1306,7 @@
  
              startTime = SPfrontEnd->IFseconds();
              SMPsolve(ckt->CKTmatrix, ckt->CKTrhs, ckt->CKTrhsSpare);
-@@ -284,10 +305,17 @@
+@@ -284,10 +306,17 @@
                  return(E_ITERLIM);
              }
  
@@ -1417,7 +1473,7 @@
  // #define PER_DEVICE_STATS
  int
  CKTload(CKTcircuit *ckt)
-@@ -59,16 +127,235 @@
+@@ -59,16 +127,254 @@
  
      startTime = SPfrontEnd->IFseconds();
      size = SMPmatSize(ckt->CKTmatrix);
@@ -1431,8 +1487,14 @@
 +    {
 +        KLUmatrix *km = ckt->CKTmatrix->SMPkluMatrix;
 +
-+        /* Lazy 1-time (or post-temp-change) capture of static Gconst (RES+rshunt) & Clin (CAP) */
-+        if (!km->CUDSS_t1_ready || km->CUDSS_t1_temp != ckt->CKTtemp) {
++        /* Lazy 1-time (or post-temp/alter-change) capture of static Gconst (RES+rshunt) & Clin (CAP) */
++        if (!km->CUDSS_t1_ready || km->CUDSS_t1_temp != ckt->CKTtemp ||
++            km->CUDSS_t1_gen != ngspice_ckt_cache_gen()) {
++            /* Preserve GPU linear-cap charge history before freeing/rebuilding mid-transient */
++            if (km->CUDSS_t1_gpucap_active && km->CUDSS_t1_gpucap_seeded) {
++                cudss_klu_t1_gpucap_sync_to_host(km, ckt->CKTstates, ckt->CKTmaxOrder);
++                km->CUDSS_t1_gpucap_seeded = 0;
++            }
 +            int res_id = -1, cap_id = -1, b4v5_id = -1, b4_id = -1;
 +            for (i = 0; i < DEVmaxnum; i++) {
 +                if (DEVices[i] && ckt->CKThead[i] && DEVices[i]->DEVpublic.name) {
@@ -1478,7 +1540,20 @@
 +                    km->CUDSS_t1_res_id = res_id;
 +                    km->CUDSS_t1_cap_id = cap_id;
 +                    km->CUDSS_t1_temp   = ckt->CKTtemp;
++                    km->CUDSS_t1_gen    = ngspice_ckt_cache_gen();
 +                    km->CUDSS_t1_ready  = 1;
++                    {
++                        unsigned char *vmask = (unsigned char *) calloc((size_t) (size + 1), 1);
++                        if (vmask) {
++                            CKTnode *nd;
++                            for (nd = ckt->CKTnodes; nd; nd = nd->next) {
++                                if (nd->number > 0 && nd->number <= size && nd->type == SP_VOLTAGE)
++                                    vmask[nd->number] = 1;
++                            }
++                            cudss_klu_t1_set_volt_mask(km, vmask, size);
++                            free(vmask);
++                        }
++                    }
 +                    km->CUDSS_t1_gpucap_active    = 0;
 +                    km->CUDSS_t1_gpucap_seeded    = 0;
 +                    km->CUDSS_t1_gpucap_rhs_dirty = 1;
@@ -1653,7 +1728,7 @@
  #ifdef PER_DEVICE_STATS
              td0 = SPfrontEnd->IFseconds();
  #endif
-@@ -77,6 +364,11 @@
+@@ -77,6 +383,11 @@
              ckt->CKTstat->devTimes[i] += SPfrontEnd->IFseconds() - td0;
              ckt->CKTstat->devCounts[i]++;
  #endif
@@ -1918,7 +1993,36 @@
          /* dctran() is entered here upon starting transient simulation
             with time 0 and restart 1.
             ckt->CKTstep, CKTfinalTime, CKTinitTime, CKTmaxStep have been
-@@ -663,6 +681,34 @@
+@@ -481,8 +499,14 @@
+ 
+ #ifdef XSPICE
+     /* Cut integration order if first timepoint after breakpoint */
+-    if ( AlmostEqualUlps( ckt->CKTtime, g_mif_info.breakpoint.last, 100 ) )
++    if ( AlmostEqualUlps( ckt->CKTtime, g_mif_info.breakpoint.last, 100 ) ) {
+         ckt->CKTorder = 1;
++#if defined(KLU) && defined(NGSPICE_CUDSS)
++        if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix &&
++            ckt->CKTmatrix->SMPkluMatrix->CUDSS_pred_hist > 1)
++            ckt->CKTmatrix->SMPkluMatrix->CUDSS_pred_hist = 1;
++#endif
++    }
+ #endif
+ 
+     /* Are we at a breakpoint, or indistinguishably close? */
+@@ -492,6 +516,12 @@
+            and limit timestep to .1 times minimum of time to next breakpoint,
+            and previous timestep. */
+         ckt->CKTorder = 1;
++#if defined(KLU) && defined(NGSPICE_CUDSS)
++        /* Do not extrapolate past a non-C1 PWL/PULSE breakpoint corner */
++        if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix &&
++            ckt->CKTmatrix->SMPkluMatrix->CUDSS_pred_hist > 1)
++            ckt->CKTmatrix->SMPkluMatrix->CUDSS_pred_hist = 1;
++#endif
+ #ifdef STEPDEBUG
+         if( (ckt->CKTdelta > .1*ckt->CKTsaveDelta) ||
+             (ckt->CKTdelta > .1*(ckt->CKTbreaks[1] - ckt->CKTbreaks[0])) ) {
+@@ -663,6 +693,39 @@
          ckt->CKTstates[i+1] = ckt->CKTstates[i];
      }
      ckt->CKTstates[0] = temp;
@@ -1944,7 +2048,12 @@
 +                km->CUDSS_pred_sol[2] = km->CUDSS_pred_sol[1];
 +                km->CUDSS_pred_sol[1] = km->CUDSS_pred_sol[0];
 +                km->CUDSS_pred_sol[0] = ptmp;
-+                memcpy(km->CUDSS_pred_sol[0], ckt->CKTrhsOld, (size_t) psize * sizeof(double));
++                /* NIiter returns OK before SWAP(CKTrhs, CKTrhsOld), except on firsttime+MODEUIC */
++                {
++                    const double *conv_sol = (firsttime && (ckt->CKTmode & MODEUIC))
++                                             ? ckt->CKTrhsOld : ckt->CKTrhs;
++                    memcpy(km->CUDSS_pred_sol[0], conv_sol, (size_t) psize * sizeof(double));
++                }
 +                if (km->CUDSS_pred_hist < 3) km->CUDSS_pred_hist++;
 +            }
 +        }
@@ -1953,7 +2062,7 @@
  
  /* 600 */
      for (;;) {
-@@ -681,9 +727,67 @@
+@@ -681,9 +744,67 @@
          ckt->CKTtime += ckt->CKTdelta;
          ckt->CKTdeltaOld[0]=ckt->CKTdelta;
          NIcomCof(ckt);
@@ -2021,7 +2130,7 @@
          save_mode = ckt->CKTmode;
          save_order = ckt->CKTorder;
  #ifdef XSPICE
-@@ -708,6 +812,25 @@
+@@ -708,6 +829,25 @@
          /* Central solver step */
          converged = NIiter(ckt,ckt->CKTtranMaxIter);
  
@@ -2047,7 +2156,7 @@
          ckt->CKTstat->STATtimePts ++;
          ckt->CKTmode = (ckt->CKTmode&MODEUIC)|MODETRAN | MODEINITPRED;
          if(firsttime && ckt->CKTstate1 && ckt->CKTstate2 && ckt->CKTstate3) {
-@@ -715,6 +838,14 @@
+@@ -715,6 +855,14 @@
                     (size_t) ckt->CKTnumStates * sizeof(double));
              memcpy(ckt->CKTstate3, ckt->CKTstate1,
                     (size_t) ckt->CKTnumStates * sizeof(double));
@@ -2062,7 +2171,7 @@
          }
          /* txl, cpl addition */
          if (converged == 1111) {
-@@ -832,7 +963,21 @@
+@@ -832,7 +980,21 @@
                      }
                  }
                  /* time point OK  - 630 */
@@ -2085,7 +2194,7 @@
  
  #ifdef NDEV
                  if (!ft_norefprint) {
-@@ -886,7 +1031,12 @@
+@@ -886,7 +1048,12 @@
  #else
                  redostep = 1;
  #endif

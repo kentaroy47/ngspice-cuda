@@ -427,21 +427,26 @@ __global__ void k_chord_res_stage1(
     const int * __restrict__ d_Ap,
     const int * __restrict__ d_Ai,
     const double * __restrict__ d_Ax_Clin,
+    const unsigned char * __restrict__ d_is_volt,
     double dag0,
+    double ag0_cur,
     double abstol,
     double reltol,
+    double vntol,
     int n,
     double * __restrict__ d_block_res,
     double * __restrict__ d_block_dv)
 {
-    double max_nres = 0.0; /* max_i |r_i| / (10*abstol + 0.5*reltol*I_scale_i) */
+    double max_nres = 0.0; /* max_i |r_i| / tol_i (translation-invariant branch scale + KVL vntol) */
     double max_dv   = 0.0;
 
     int tid = threadIdx.x;
     int idx = blockIdx.x * blockDim.x + tid;
     int stride = blockDim.x * gridDim.x;
-    const double abs_floor = fmax(10.0 * abstol, 1.0e-12);
+    const double kcl_floor = fmax(10.0 * abstol, 1.0e-12);
+    const double kvl_floor = fmax(vntol, 1.0e-12);
     const double rel_scale = 0.5 * reltol;
+    const double abs_ag0   = fabs(ag0_cur);
 
     for (int row = idx; row < n; row += stride) {
         double xv = d_x[row];
@@ -453,8 +458,10 @@ __global__ void k_chord_res_stage1(
         }
         if (dv > max_dv) max_dv = dv;
 
+        const int is_volt = (d_is_volt != NULL) ? (int) d_is_volt[row] : 1;
         double r = 0.0;
         double i_scale = 0.0;
+        double ac_rowsum = 0.0;
         int p0 = d_nl_csr_row[row];
         int p1 = d_nl_csr_row[row + 1];
         for (int p = p0; p < p1; ++p) {
@@ -464,26 +471,40 @@ __global__ void k_chord_res_stage1(
             int col = d_nl_csr_col[p];
             if (da != 0.0) {
                 r += da * (d_x[col] - d_x_prev[col]);
+            }
+            if (is_volt) {
+                /* Translation-invariant branch scale: floating switches at V_D=V_S=Vcm contribute 0,
+                 * grounded devices contribute |row_sum| * |xv|. */
+                ac_rowsum += ac;
+                if (col != row) i_scale += fabs(ac) * fabs(d_x[col] - xv);
+            } else {
                 i_scale += fabs(ac) * fabs(d_x[col]);
             }
         }
+        if (is_volt) i_scale += fabs(ac_rowsum) * fabs(xv);
+
         if (dag0 != 0.0) {
             int c0 = d_Ap[row];
             int c1 = d_Ap[row + 1];
             double csum = 0.0;
             double cscale = 0.0;
+            double c_rowsum = 0.0;
+            double dv_row = xv - d_x_prev[row];
             for (int p = c0; p < c1; ++p) {
                 double c = d_Ax_Clin[p];
                 if (c != 0.0) {
                     int col = d_Ai[p];
-                    csum += c * (d_x[col] - d_x_prev[col]);
-                    cscale += fabs(c) * fabs(d_x[col]);
+                    double dv_col = d_x[col] - d_x_prev[col];
+                    csum += c * dv_col;
+                    c_rowsum += c;
+                    if (col != row) cscale += fabs(c) * fabs(dv_col - dv_row);
                 }
             }
+            cscale += fabs(c_rowsum) * fabs(dv_row);
             r += dag0 * csum;
-            i_scale += fabs(dag0) * cscale;
+            i_scale += abs_ag0 * cscale;
         }
-        double tol = abs_floor + rel_scale * i_scale;
+        double tol = (is_volt ? kcl_floor : kvl_floor) + rel_scale * i_scale;
         double nres = fabs(r) / tol;
         if (!isfinite(nres)) nres = 1.0e300;
         if (nres > max_nres) max_nres = nres;
@@ -770,9 +791,12 @@ int cudss_t1_chord_res_infnorm_gpu(
     const int *d_Ap,
     const int *d_Ai,
     const double *d_Ax_Clin,
+    const unsigned char *d_is_volt,
     double dag0,
+    double ag0_cur,
     double abstol,
     double reltol,
+    double vntol,
     int n,
     double *d_block_res,
     double *d_block_dv,
@@ -788,7 +812,8 @@ int cudss_t1_chord_res_infnorm_gpu(
     k_chord_res_stage1<<<grid, block, 0, stream>>>(
         d_nl_csr_row, d_nl_csr_col, d_nl_csr_nlk,
         d_Ax_NL_fac, d_Ax_NL_cur, d_x, d_x_prev,
-        d_Ap, d_Ai, d_Ax_Clin, dag0, abstol, reltol, n,
+        d_Ap, d_Ai, d_Ax_Clin, d_is_volt,
+        dag0, ag0_cur, abstol, reltol, vntol, n,
         d_block_res, d_block_dv);
     k_chord_res_stage2<<<1, 256, 0, stream>>>(
         d_block_res, d_block_dv, grid, d_out_stats);

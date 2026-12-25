@@ -45,6 +45,10 @@ if [ -z "${CUDSS_ROOT:-}" ] || [ ! -f "$CUDSS_ROOT/include/cudss.h" ]; then
   exit 1
 fi
 
+CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+if [ ! -d "$CUDA_HOME/include" ] && [ -f "$CUDSS_ROOT/include/cuda_runtime.h" ]; then
+  CUDA_HOME="$CUDSS_ROOT"
+fi
 CUDA_LIBDIR="$CUDA_HOME/lib64"
 if [ ! -d "$CUDA_LIBDIR" ] && [ -d "$CUDA_HOME/lib" ]; then
   CUDA_LIBDIR="$CUDA_HOME/lib"
@@ -91,26 +95,34 @@ if [ -z "$CUDSS_SO" ]; then
   exit 1
 fi
 ln -sf "$CUDSS_SO" cudss_link/libcudss.so
+if [ ! -e "$CUDA_LIBDIR/libcudart.so" ]; then
+  CUDART_SO="$(ls "$CUDA_LIBDIR"/libcudart.so* "$CUDSS_ROOT/lib"/libcudart.so* 2>/dev/null | head -n 1 || true)"
+  if [ -n "$CUDART_SO" ]; then
+    ln -sf "$CUDART_SO" cudss_link/libcudart.so
+  fi
+fi
 
 cd "ngspice-${NGSPICE_VER}"
 echo "Applying ngspice-cuda patch..."
 patch -p1 < "$REPO_ROOT/patches/ngspice-47-cuda-cudss.patch"
 
-# Copy any standalone headers / CUDA kernel sources shipped by ngspice-cuda
-cp -f "$REPO_ROOT/src/"*.h src/maths/KLU/ 2>/dev/null || true
+# Copy standalone headers shipped by ngspice-cuda (fail loudly if missing)
+cp -f "$REPO_ROOT/src/"*.h src/maths/KLU/
 
 EXTRA_LIBS=""
 if ls "$REPO_ROOT/src/"*.cu >/dev/null 2>&1; then
+  PORTABLE_ARCH_FLAGS="-gencode arch=compute_70,code=sm_70 -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_90,code=compute_90"
   if [ -n "${CUDA_ARCH:-}" ]; then
     case "$CUDA_ARCH" in
       [0-9][0-9]|[0-9][0-9][0-9]) NVCC_ARCH_FLAGS="-arch=sm_${CUDA_ARCH}" ;;
       *) NVCC_ARCH_FLAGS="-arch=${CUDA_ARCH}" ;;
     esac
-  elif command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+  elif command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1 && \
+       "$NVCC_BIN" -arch=native -x cu /dev/null -c -o /dev/null >/dev/null 2>&1; then
     NVCC_ARCH_FLAGS="-arch=native"
   else
-    # Portable multi-arch PTX/SASS fallback for headless login/CI build nodes
-    NVCC_ARCH_FLAGS="-gencode arch=compute_80,code=sm_80 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_90,code=compute_90"
+    # Portable multi-arch PTX/SASS fallback (Volta sm_70 through Hopper/Blackwell PTX)
+    NVCC_ARCH_FLAGS="$PORTABLE_ARCH_FLAGS"
   fi
   echo "Compiling CUDA helper kernels ($NVCC_ARCH_FLAGS)..."
   OBJS=""
@@ -123,6 +135,15 @@ if ls "$REPO_ROOT/src/"*.cu >/dev/null 2>&1; then
   ar rcs "$BUILD_ROOT/cudss_link/libcudss_t1_kern.a" $OBJS
   EXTRA_LIBS="-lcudss_t1_kern"
 fi
+
+# Include sibling PyPI nvidia wheel lib dirs (cublas/cuda_nvrtc for nvidia-cudss-cu12 split wheels)
+EXTRA_RPATH=""
+NVIDIA_PARENT="$(dirname "$CUDSS_ROOT")"
+for sublib in cublas/lib cuda_nvrtc/lib cuda_runtime/lib; do
+  if [ -d "$NVIDIA_PARENT/$sublib" ]; then
+    EXTRA_RPATH="$EXTRA_RPATH -L$NVIDIA_PARENT/$sublib -Wl,-rpath,$NVIDIA_PARENT/$sublib"
+  fi
+done
 
 mkdir -p "$BUILD_ROOT/build_obj"
 cd "$BUILD_ROOT/build_obj"
@@ -139,12 +160,13 @@ CC="$CC" CXX="$CXX" "$BUILD_ROOT/ngspice-${NGSPICE_VER}/configure" \
   --without-readline \
   CFLAGS="-O3 $HOST_ARCH_FLAGS" \
   CPPFLAGS="-DNGSPICE_CUDSS -I$CUDA_HOME/include -I$CUDSS_ROOT/include" \
-  LDFLAGS="-L$BUILD_ROOT/cudss_link -L$CUDSS_ROOT/lib -L$CUDA_LIBDIR -Wl,-rpath,$CUDSS_ROOT/lib -Wl,-rpath,$CUDA_LIBDIR" \
+  LDFLAGS="-L$BUILD_ROOT/cudss_link -L$CUDSS_ROOT/lib -L$CUDA_LIBDIR -Wl,-rpath,$CUDSS_ROOT/lib -Wl,-rpath,$CUDA_LIBDIR $EXTRA_RPATH" \
   LIBS="$EXTRA_LIBS -lcudss -lcudart -lstdc++"
 
 if [ -f "$REPO_ROOT/src/b4v5_simd8.cpp" ]; then
+  # Always build pure AVX512F+FMA path with runtime CPUID dispatch (safe on non-AVX-512 CPUs)
   SIMD_FLAGS="-O3 -std=c++14 $HOST_ARCH_FLAGS -fopenmp -fPIC"
-  if [ "$HOST_ARCH_EXPLICIT" -eq 0 ] && grep -qw avx512f /proc/cpuinfo 2>/dev/null; then
+  if "$CXX" -mavx512f -mfma -x c++ /dev/null -c -o /dev/null >/dev/null 2>&1; then
     SIMD_FLAGS="$SIMD_FLAGS -mavx512f -mfma"
   fi
   echo "Compiling Tier L1-B2 BSIM4v5 SIMD8 engine ($CXX $SIMD_FLAGS)..."

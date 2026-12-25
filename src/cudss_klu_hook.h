@@ -154,9 +154,12 @@ extern int cudss_t1_chord_res_infnorm_gpu(
     const int *d_Ap,
     const int *d_Ai,
     const double *d_Ax_Clin,
+    const unsigned char *d_is_volt,
     double dag0,
+    double ag0_cur,
     double abstol,
     double reltol,
+    double vntol,
     int n,
     double *d_block_res,
     double *d_block_dv,
@@ -295,6 +298,7 @@ typedef struct sCudssKluCtx {
     double *d_chord_bdv;       /* [chord_res_blocks] */
     double *d_chord_stats;     /* [2]: max_res, max_dv */
     double *h_chord_stats;     /* [2] pinned host */
+    unsigned char *d_is_volt;  /* [n] 1 for SP_VOLTAGE (KCL), 0 for SP_CURRENT (KVL) */
     long long n_chord_skip;
     long long n_chord_res_fail;
     long long n_chord_refac_jtol;
@@ -483,6 +487,7 @@ static void cudss_klu_free_t1_buffers(CudssKluCtx *ctx)
     if (ctx->d_chord_bdv)    { cudaFree(ctx->d_chord_bdv);  ctx->d_chord_bdv = NULL; }
     if (ctx->d_chord_stats)  { cudaFree(ctx->d_chord_stats); ctx->d_chord_stats = NULL; }
     if (ctx->h_chord_stats)  { cudaFreeHost(ctx->h_chord_stats); ctx->h_chord_stats = NULL; }
+    if (ctx->d_is_volt)      { cudaFree(ctx->d_is_volt);     ctx->d_is_volt = NULL; }
     ctx->chord_res_blocks = 0;
     ctx->chord_ready = 0;
     ctx->chord_fac_valid = 0;
@@ -602,12 +607,12 @@ static int cudss_klu_analyze(KLUmatrix *km)
     ctx->chord_mode = (ngspice_cudss_t1_enabled() && !ctx->check_res && ctx->ir_steps == 0)
                       ? cudss_env_int("NGSPICE_CUDSS_CHORD", 0)
                       : 0;
-    ctx->chord_jtol       = cudss_env_double("NGSPICE_CUDSS_CHORD_JTOL", 0.50);
+    ctx->chord_jtol       = cudss_env_double("NGSPICE_CUDSS_CHORD_JTOL", 0.60);
     ctx->chord_jfloor     = cudss_env_double("NGSPICE_CUDSS_CHORD_JFLOOR", 3.0e-5);
     ctx->chord_rtol       = cudss_env_double("NGSPICE_CUDSS_CHORD_RTOL", 1.0);
-    ctx->chord_ag0_tol    = cudss_env_double("NGSPICE_CUDSS_CHORD_AG0TOL", 0.35);
+    ctx->chord_ag0_tol    = cudss_env_double("NGSPICE_CUDSS_CHORD_AG0TOL", 0.40);
     ctx->chord_max_streak = cudss_env_int("NGSPICE_CUDSS_CHORD_MAX", 12);
-    ctx->chord_max_iterno = cudss_env_int("NGSPICE_CUDSS_CHORD_MAXIT", 6);
+    ctx->chord_max_iterno = cudss_env_int("NGSPICE_CUDSS_CHORD_MAXIT", 8);
     ctx->gather_omp_min   = cudss_env_int("NGSPICE_T1_GATHER_OMP_MIN", 32768);
     ctx->chord_prev_dv    = 1.0e30;
     ctx->chord_prev_res   = 1.0e30;
@@ -1560,6 +1565,32 @@ static void cudss_klu_t1_preassemble_linear_impl(KLUmatrix *km, double ag0)
  * Called from SMPreorder() (full_factor=1) or SMPluFac() (full_factor=0).
  * gmin_gpu is non-zero ONLY when T1-1 fast path deferred Gmin addition to GPU.
  */
+static void cudss_klu_t1_set_volt_mask_impl(KLUmatrix *km, const unsigned char *is_volt_1based, int size)
+{
+    if (!km || !km->CUDSSctx || !is_volt_1based || size <= 0) return;
+    CudssKluCtx *ctx = (CudssKluCtx *) km->CUDSSctx;
+    int n = ctx->n;
+    if (n <= 0) return;
+    unsigned char *h_mask = (unsigned char *) calloc((size_t) n, 1);
+    if (!h_mask) return;
+    for (int i = 0; i < n; ++i) {
+        unsigned int old_nd = (km->KLUmatrixNodeCollapsingNewToOld)
+                              ? km->KLUmatrixNodeCollapsingNewToOld[i + 1]
+                              : (unsigned int) (i + 1);
+        h_mask[i] = (old_nd > 0 && (int) old_nd <= size) ? is_volt_1based[old_nd] : 1;
+    }
+    if (!ctx->d_is_volt) {
+        if (cudaMalloc((void **) &ctx->d_is_volt, (size_t) n) != cudaSuccess) {
+            ctx->d_is_volt = NULL;
+            free(h_mask);
+            return;
+        }
+    }
+    cudaMemcpyAsync(ctx->d_is_volt, h_mask, (size_t) n, cudaMemcpyHostToDevice, g_cudss_stream);
+    cudaStreamSynchronize(g_cudss_stream);
+    free(h_mask);
+}
+
 static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, double piv_rel, double gmin_gpu)
 {
     CudssKluCtx *ctx = (CudssKluCtx *) km->CUDSSctx;
@@ -1745,6 +1776,33 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
     cudssDataGet(g_cudss_handle, ctx->data, CUDSS_DATA_INFO, &info, sizeof(info), &sw);
 
     if (st != CUDSS_STATUS_SUCCESS || info != 0) {
+        if (ctx->pivot_type != 0) {
+            /* Permanently latch CUDSS_PIVOT_AUTO on singular encounter and retry ANALYSIS + FACTORIZATION */
+            ctx->pivot_type = 0;
+            cudssPivotType_t pt_auto = CUDSS_PIVOT_AUTO;
+            cudssConfigSet(ctx->config, CUDSS_CONFIG_PIVOT_TYPE, &pt_auto, sizeof(pt_auto));
+            if (ctx->verbose) {
+                fprintf(stderr, "[ngspice-cuDSS] PIVOT_NONE failed in sync factor (st=%d, info=%d); permanently latching CUDSS_PIVOT_AUTO\n",
+                        (int) st, info);
+            }
+            info = 0;
+            cudssDataSet(g_cudss_handle, ctx->data, CUDSS_DATA_INFO, &info, sizeof(info));
+            cudssStatus_t st_a = cudssExecute(g_cudss_handle, CUDSS_PHASE_ANALYSIS,
+                                              ctx->config, ctx->data, ctx->matA, ctx->matX, ctx->matB);
+            if (st_a == CUDSS_STATUS_SUCCESS) {
+                ctx->n_analysis++;
+                phase = CUDSS_PHASE_FACTORIZATION;
+                st = cudssExecute(g_cudss_handle, phase,
+                                  ctx->config, ctx->data, ctx->matA, ctx->matX, ctx->matB);
+            } else {
+                st = st_a;
+            }
+            cudaStreamSynchronize(g_cudss_stream);
+            cudssDataGet(g_cudss_handle, ctx->data, CUDSS_DATA_INFO, &info, sizeof(info), &sw);
+        }
+    }
+
+    if (st != CUDSS_STATUS_SUCCESS || info != 0) {
         ctx->n_singular++;
         if (km->KLUmatrixCommon) {
             km->KLUmatrixCommon->status = KLU_SINGULAR;
@@ -1837,15 +1895,16 @@ static int cudss_klu_solve(KLUmatrix *km)
     if (prof_this) cudaEventRecord(ctx->ev_t4, g_cudss_stream);
     if (st == CUDSS_STATUS_SUCCESS) {
         if (chord_did_corr && ctx->d_chord_stats && ctx->h_chord_stats) {
-            /* Fused exact GPU KCL residual check: max_i |r_i| / (10*abstol + 0.5*reltol*I_scale_i) */
+            /* Fused exact GPU KCL/KVL residual check (translation-invariant branch scale + KVL vntol) */
             double c_abstol = (km->CUDSS_chord_abstol > 0.0) ? km->CUDSS_chord_abstol : 1.0e-12;
             double c_reltol = (km->CUDSS_chord_reltol > 0.0) ? km->CUDSS_chord_reltol : 1.0e-3;
+            double c_vntol  = (km->CUDSS_chord_vntol  > 0.0) ? km->CUDSS_chord_vntol  : 1.0e-6;
             cudss_t1_chord_res_infnorm_gpu(
                 ctx->d_nl_csr_row, ctx->d_nl_csr_col, ctx->d_nl_csr_nlk,
                 ctx->d_Ax_NL_fac, ctx->d_Ax_NL, ctx->d_x, ctx->d_x_prev,
-                ctx->d_Ap, ctx->d_Ai, ctx->d_Ax_Clin,
-                ctx->chord_ag0_fac - ctx->chord_cur_ag0,
-                c_abstol, c_reltol, ctx->n,
+                ctx->d_Ap, ctx->d_Ai, ctx->d_Ax_Clin, ctx->d_is_volt,
+                ctx->chord_ag0_fac - ctx->chord_cur_ag0, ctx->chord_cur_ag0,
+                c_abstol, c_reltol, c_vntol, ctx->n,
                 ctx->d_chord_bres, ctx->d_chord_bdv, ctx->chord_res_blocks,
                 ctx->d_chord_stats, g_cudss_stream);
             cudaMemcpyAsync(ctx->h_chord_stats, ctx->d_chord_stats,
@@ -1933,18 +1992,22 @@ static int cudss_klu_solve(KLUmatrix *km)
         cudssStatus_t st_f = CUDSS_STATUS_EXECUTION_FAILED;
         cudssStatus_t st_s = CUDSS_STATUS_EXECUTION_FAILED;
 
-        /* Recovery 1: If this came from async refactor, retry full pivoting factorization */
-        if (was_async) {
-            if (ctx->pivot_type != 0) {
-                cudssPivotType_t pt_auto = CUDSS_PIVOT_AUTO;
-                cudssConfigSet(ctx->config, CUDSS_CONFIG_PIVOT_TYPE, &pt_auto, sizeof(pt_auto));
+        /* Permanently latch CUDSS_PIVOT_AUTO if PIVOT_NONE failed so Recovery 1 SOLVE & Recovery 2 both use pivoting */
+        int switched_pivot = 0;
+        if (ctx->pivot_type != 0) {
+            ctx->pivot_type = 0;
+            cudssPivotType_t pt_auto = CUDSS_PIVOT_AUTO;
+            cudssConfigSet(ctx->config, CUDSS_CONFIG_PIVOT_TYPE, &pt_auto, sizeof(pt_auto));
+            switched_pivot = 1;
+            if (ctx->verbose) {
+                fprintf(stderr, "[ngspice-cuDSS] PIVOT_NONE failed in solve; permanently latching CUDSS_PIVOT_AUTO for recovery\n");
             }
+        }
+
+        /* Recovery 1: If this came from async refactor (and pivot mode did not change), retry full pivoting factorization */
+        if (was_async && !switched_pivot) {
             st_f = cudssExecute(g_cudss_handle, CUDSS_PHASE_FACTORIZATION,
                                 ctx->config, ctx->data, ctx->matA, ctx->matX, ctx->matB);
-            if (ctx->pivot_type != 0) {
-                cudssPivotType_t pt_orig = (cudssPivotType_t) ctx->pivot_type;
-                cudssConfigSet(ctx->config, CUDSS_CONFIG_PIVOT_TYPE, &pt_orig, sizeof(pt_orig));
-            }
             if (st_f == CUDSS_STATUS_SUCCESS) {
                 ctx->n_factor++;
                 st_s = cudssExecute(g_cudss_handle, CUDSS_PHASE_SOLVE,
