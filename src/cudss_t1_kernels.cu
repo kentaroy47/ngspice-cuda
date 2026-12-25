@@ -670,6 +670,26 @@ __global__ void k_niconv_stage2(
     }
 }
 
+/* Phase 3 (v0.6): Build B complex affine matrices Y_k = A0 + omega_k * D in VRAM
+ * (2D grid: p in [0, nz), k in [0, B); zero 64-bit div & uniform d_omega[k] per CTA!) */
+__global__ void k_build_complex_affine_batch(
+    const double * __restrict__ d_A0,
+    const double * __restrict__ d_D,
+    const double * __restrict__ d_omega,
+    double * __restrict__ d_Y,
+    int nz,
+    int B)
+{
+    int p = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    int k = (int) blockIdx.y;
+    if (p >= nz || k >= B) return;
+    double w = d_omega[k];
+    size_t out_idx = ((size_t) k * (size_t) nz + (size_t) p) * 2ULL;
+    size_t in_idx  = (size_t) p * 2ULL;
+    d_Y[out_idx]     = d_A0[in_idx]     + w * d_D[in_idx];
+    d_Y[out_idx + 1] = d_A0[in_idx + 1] + w * d_D[in_idx + 1];
+}
+
 extern "C" {
 
 int cudss_t1_preassemble_linear_gpu(
@@ -959,6 +979,22 @@ int cudss_t1_niconv_gpu(
     k_niconv_stage1<<<grid, block, 0, stream>>>(
         d_x, d_x_prev, d_is_volt, abstol, reltol, vntol, check_conv, n, d_block_nc);
     k_niconv_stage2<<<1, 256, 0, stream>>>(d_block_nc, grid, d_out_stats);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 1;
+}
+
+int cudss_t1_build_complex_affine_batch_gpu(
+    const double *d_A0,
+    const double *d_D,
+    const double *d_omega,
+    double *d_Y,
+    int nz,
+    int B,
+    cudaStream_t stream)
+{
+    if (nz <= 0 || B <= 0) return 0;
+    const unsigned int block = 256;
+    dim3 grid((unsigned int) ((nz + (int) block - 1) / (int) block), (unsigned int) B, 1);
+    k_build_complex_affine_batch<<<grid, block, 0, stream>>>(d_A0, d_D, d_omega, d_Y, nz, B);
     return (cudaGetLastError() == cudaSuccess) ? 0 : 1;
 }
 

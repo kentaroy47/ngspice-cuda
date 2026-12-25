@@ -16,8 +16,15 @@ cd "$WORK_DIR"
 
 echo "=== ngspice-cuda Reproducible RC-PEX Benchmark Suite ==="
 echo "Binary : $NGSPICE_BIN"
-echo "Presets: $PRESETS"
+echo "Presets: $PRESETS (accuracy preset: ${NGSPICE_CUDSS_PRESET:-moderate})"
 echo ""
+
+if [ -z "${TOL_RMS:-}" ]; then
+  case "${NGSPICE_CUDSS_PRESET:-moderate}" in
+    conservative|exact|0) TOL_RMS="1e-3" ;;
+    *)                    TOL_RMS="1e-2" ;;
+  esac
+fi
 
 for preset in $PRESETS; do
   deck="$WORK_DIR/bench_pex_${preset}.cir"
@@ -38,7 +45,7 @@ for preset in $PRESETS; do
 
   "$PYTHON_BIN" "$SCRIPT_DIR/verify_waveforms.py" \
     "$WORK_DIR/out_${preset}_klu.dat" "$WORK_DIR/out_${preset}_gpu.dat" \
-    --names clk_src out_0 out_mid out_last --dt 0.05e-9
+    --names clk_src out_0 out_mid out_last --dt 0.05e-9 --tol-rms "$TOL_RMS"
 
   "$PYTHON_BIN" - "$preset" "$WORK_DIR/log_${preset}_klu.txt" "$WORK_DIR/log_${preset}_gpu.txt" << 'PY'
 import re, sys
