@@ -21,6 +21,21 @@ __global__ void k_assemble_linear_rc(
     }
 }
 
+__global__ void k_scatter_nl_delta_save(
+    double * __restrict__ d_Ax,
+    const int * __restrict__ d_nl_idx,
+    const double * __restrict__ d_Ax_NL,
+    double * __restrict__ d_Ax_NL_fac,
+    int nnz_nl)
+{
+    int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < nnz_nl) {
+        double v = d_Ax_NL[k];
+        d_Ax[d_nl_idx[k]] += v;
+        if (d_Ax_NL_fac) d_Ax_NL_fac[k] = v;
+    }
+}
+
 __global__ void k_scatter_nl_delta(
     double * __restrict__ d_Ax,
     const int * __restrict__ d_nl_idx,
@@ -364,6 +379,7 @@ __global__ void k_cap_trunc_stage2(
  * ========================================================================= */
 __global__ void k_chord_rhs_correct(
     double * __restrict__ d_b,
+    const double * __restrict__ d_b_C,
     const int * __restrict__ d_nl_csr_row,
     const int * __restrict__ d_nl_csr_col,
     const int * __restrict__ d_nl_csr_nlk,
@@ -378,7 +394,7 @@ __global__ void k_chord_rhs_correct(
 {
     int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= n) return;
-    double corr = 0.0;
+    double corr = (d_b_C != NULL) ? d_b_C[row] : 0.0;
 
     int p0 = d_nl_csr_row[row];
     int p1 = d_nl_csr_row[row + 1];
@@ -409,12 +425,9 @@ __global__ void k_chord_rhs_correct(
 }
 
 /*
- * Exact GPU KCL residual & step-norm reduction after Chord-Newton solve:
- *   Since A_fac * V_{k+1} = b_cur + (A_fac - A_cur) * V_k,
- *   the exact linearized KCL residual is:
- *     r = b_cur - A_cur * V_{k+1} = (A_fac - A_cur) * (V_{k+1} - V_k)
- *       = [(A_NL_fac - A_NL_cur) + dag0 * C_lin] * (d_x - d_x_prev).
- *   Computes max_i |r_i| and max_i |dx_i| in ~10 us with zero extra syncs!
+ * Exact GPU KCL residual + step-norm + NIconvTest reduction after Chord-Newton solve:
+ *   Computes max_i |r_i|/tol_i, max_i |dx_i|, and exact SPICE NIconvTest flag (0=ok, 1=noncon, 2=NaN/Inf)
+ *   in ONE fused pass (~12 us, ZERO extra syncs or kernel launches!).
  */
 __global__ void k_chord_res_stage1(
     const int * __restrict__ d_nl_csr_row,
@@ -433,12 +446,15 @@ __global__ void k_chord_res_stage1(
     double abstol,
     double reltol,
     double vntol,
+    int check_conv,
     int n,
     double * __restrict__ d_block_res,
-    double * __restrict__ d_block_dv)
+    double * __restrict__ d_block_dv,
+    double * __restrict__ d_block_nc)
 {
-    double max_nres = 0.0; /* max_i |r_i| / tol_i (translation-invariant branch scale + KVL vntol) */
+    double max_nres = 0.0;
     double max_dv   = 0.0;
+    double max_nc   = 0.0;
 
     int tid = threadIdx.x;
     int idx = blockIdx.x * blockDim.x + tid;
@@ -450,15 +466,22 @@ __global__ void k_chord_res_stage1(
 
     for (int row = idx; row < n; row += stride) {
         double xv = d_x[row];
-        double dv = fabs(xv - d_x_prev[row]);
+        double xp = d_x_prev[row];
         if (!isfinite(xv)) {
             max_nres = 1.0e300;
             max_dv   = 1.0e300;
+            max_nc   = 2.0;
             continue;
         }
+        double dv = fabs(xv - xp);
         if (dv > max_dv) max_dv = dv;
 
         const int is_volt = (d_is_volt != NULL) ? (int) d_is_volt[row] : 1;
+        if (check_conv && max_nc < 1.0) {
+            double ntol = reltol * fmax(fabs(xv), fabs(xp)) + (is_volt ? vntol : abstol);
+            if (dv > ntol) max_nc = 1.0;
+        }
+
         double r = 0.0;
         double i_scale = 0.0;
         double ac_rowsum = 0.0;
@@ -473,8 +496,6 @@ __global__ void k_chord_res_stage1(
                 r += da * (d_x[col] - d_x_prev[col]);
             }
             if (is_volt) {
-                /* Translation-invariant branch scale: floating switches at V_D=V_S=Vcm contribute 0,
-                 * grounded devices contribute |row_sum| * |xv|. */
                 ac_rowsum += ac;
                 if (col != row) i_scale += fabs(ac) * fabs(d_x[col] - xv);
             } else {
@@ -489,7 +510,7 @@ __global__ void k_chord_res_stage1(
             double csum = 0.0;
             double cscale = 0.0;
             double c_rowsum = 0.0;
-            double dv_row = xv - d_x_prev[row];
+            double dv_row = xv - xp;
             for (int p = c0; p < c1; ++p) {
                 double c = d_Ax_Clin[p];
                 if (c != 0.0) {
@@ -512,24 +533,30 @@ __global__ void k_chord_res_stage1(
 
     max_nres = warp_max_f64(max_nres);
     max_dv   = warp_max_f64(max_dv);
+    max_nc   = warp_max_f64(max_nc);
     __shared__ double s_res[32];
     __shared__ double s_dv[32];
+    __shared__ double s_nc[32];
     int lane = tid & 31;
     int warp = tid >> 5;
     if (lane == 0) {
         s_res[warp] = max_nres;
         s_dv[warp]  = max_dv;
+        s_nc[warp]  = max_nc;
     }
     __syncthreads();
     if (warp == 0) {
         int n_warps = blockDim.x >> 5;
         double vr = (lane < n_warps) ? s_res[lane] : 0.0;
         double vd = (lane < n_warps) ? s_dv[lane]  : 0.0;
+        double vn = (lane < n_warps) ? s_nc[lane]  : 0.0;
         vr = warp_max_f64(vr);
         vd = warp_max_f64(vd);
+        vn = warp_max_f64(vn);
         if (lane == 0) {
             d_block_res[blockIdx.x] = vr;
             d_block_dv[blockIdx.x]  = vd;
+            d_block_nc[blockIdx.x]  = vn;
         }
     }
 }
@@ -537,32 +564,105 @@ __global__ void k_chord_res_stage1(
 __global__ void k_chord_res_stage2(
     const double * __restrict__ d_block_res,
     const double * __restrict__ d_block_dv,
+    const double * __restrict__ d_block_nc,
     int n_blocks,
     double * __restrict__ d_out_stats)
 {
-    double mr = 0.0, md = 0.0;
+    double mr = 0.0, md = 0.0, mn = 0.0;
     for (int i = threadIdx.x; i < n_blocks; i += blockDim.x) {
         mr = fmax(mr, d_block_res[i]);
         md = fmax(md, d_block_dv[i]);
+        mn = fmax(mn, d_block_nc[i]);
     }
     mr = warp_max_f64(mr);
     md = warp_max_f64(md);
+    mn = warp_max_f64(mn);
     __shared__ double s_res[32];
     __shared__ double s_dv[32];
+    __shared__ double s_nc[32];
     int lane = threadIdx.x & 31;
     int warp = threadIdx.x >> 5;
-    if (lane == 0) { s_res[warp] = mr; s_dv[warp] = md; }
+    if (lane == 0) { s_res[warp] = mr; s_dv[warp] = md; s_nc[warp] = mn; }
     __syncthreads();
     if (warp == 0) {
         int n_warps = blockDim.x >> 5;
         double vr = (lane < n_warps) ? s_res[lane] : 0.0;
         double vd = (lane < n_warps) ? s_dv[lane]  : 0.0;
+        double vn = (lane < n_warps) ? s_nc[lane]  : 0.0;
         vr = warp_max_f64(vr);
         vd = warp_max_f64(vd);
+        vn = warp_max_f64(vn);
         if (lane == 0) {
             d_out_stats[0] = vr;
             d_out_stats[1] = vd;
+            d_out_stats[2] = vn;
         }
+    }
+}
+
+/* Fast GPU NIconvTest + isfinite check for non-Chord Refactor solves (~3 us) */
+__global__ void k_niconv_stage1(
+    const double * __restrict__ d_x,
+    const double * __restrict__ d_x_prev,
+    const unsigned char * __restrict__ d_is_volt,
+    double abstol,
+    double reltol,
+    double vntol,
+    int check_conv,
+    int n,
+    double * __restrict__ d_block_nc)
+{
+    double max_nc = 0.0;
+    int tid = threadIdx.x;
+    int idx = blockIdx.x * blockDim.x + tid;
+    int stride = blockDim.x * gridDim.x;
+    for (int row = idx; row < n; row += stride) {
+        double xv = d_x[row];
+        if (!isfinite(xv)) {
+            max_nc = 2.0;
+            break;
+        }
+        if (check_conv && max_nc < 1.0) {
+            double xp = d_x_prev[row];
+            int is_volt = (d_is_volt != NULL) ? (int) d_is_volt[row] : 1;
+            double ntol = reltol * fmax(fabs(xv), fabs(xp)) + (is_volt ? vntol : abstol);
+            if (fabs(xv - xp) > ntol) max_nc = 1.0;
+        }
+    }
+    max_nc = warp_max_f64(max_nc);
+    __shared__ double s_nc[32];
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    if (lane == 0) s_nc[warp] = max_nc;
+    __syncthreads();
+    if (warp == 0) {
+        int n_warps = blockDim.x >> 5;
+        double vn = (lane < n_warps) ? s_nc[lane] : 0.0;
+        vn = warp_max_f64(vn);
+        if (lane == 0) d_block_nc[blockIdx.x] = vn;
+    }
+}
+
+__global__ void k_niconv_stage2(
+    const double * __restrict__ d_block_nc,
+    int n_blocks,
+    double * __restrict__ d_out_stats)
+{
+    double mn = 0.0;
+    for (int i = threadIdx.x; i < n_blocks; i += blockDim.x) {
+        mn = fmax(mn, d_block_nc[i]);
+    }
+    mn = warp_max_f64(mn);
+    __shared__ double s_nc[32];
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    if (lane == 0) s_nc[warp] = mn;
+    __syncthreads();
+    if (warp == 0) {
+        int n_warps = blockDim.x >> 5;
+        double vn = (lane < n_warps) ? s_nc[lane] : 0.0;
+        vn = warp_max_f64(vn);
+        if (lane == 0) d_out_stats[2] = vn;
     }
 }
 
@@ -588,6 +688,7 @@ int cudss_t1_scatter_nl_and_gmin_gpu(
     double *d_Ax,
     const int *d_nl_idx,
     const double *d_Ax_NL,
+    double *d_Ax_NL_fac,
     int nnz_nl,
     const int *d_diag_idx,
     int n_diag,
@@ -597,7 +698,11 @@ int cudss_t1_scatter_nl_and_gmin_gpu(
     const int block = 256;
     if (nnz_nl > 0) {
         int grid_nl = (nnz_nl + block - 1) / block;
-        k_scatter_nl_delta<<<grid_nl, block, 0, stream>>>(d_Ax, d_nl_idx, d_Ax_NL, nnz_nl);
+        if (d_Ax_NL_fac) {
+            k_scatter_nl_delta_save<<<grid_nl, block, 0, stream>>>(d_Ax, d_nl_idx, d_Ax_NL, d_Ax_NL_fac, nnz_nl);
+        } else {
+            k_scatter_nl_delta<<<grid_nl, block, 0, stream>>>(d_Ax, d_nl_idx, d_Ax_NL, nnz_nl);
+        }
     }
     if (gmin != 0.0 && n_diag > 0) {
         int grid_d = (n_diag + block - 1) / block;
@@ -613,6 +718,7 @@ int cudss_t1_assemble_matrix_gpu(
     double ag0,
     const int *d_nl_idx,
     const double *d_Ax_NL,
+    double *d_Ax_NL_fac,
     int nz,
     int nnz_nl,
     const int *d_diag_idx,
@@ -627,7 +733,11 @@ int cudss_t1_assemble_matrix_gpu(
     }
     if (nnz_nl > 0) {
         int grid_nl = (nnz_nl + block - 1) / block;
-        k_scatter_nl_delta<<<grid_nl, block, 0, stream>>>(d_Ax, d_nl_idx, d_Ax_NL, nnz_nl);
+        if (d_Ax_NL_fac) {
+            k_scatter_nl_delta_save<<<grid_nl, block, 0, stream>>>(d_Ax, d_nl_idx, d_Ax_NL, d_Ax_NL_fac, nnz_nl);
+        } else {
+            k_scatter_nl_delta<<<grid_nl, block, 0, stream>>>(d_Ax, d_nl_idx, d_Ax_NL, nnz_nl);
+        }
     }
     if (gmin != 0.0 && n_diag > 0) {
         int grid_d = (n_diag + block - 1) / block;
@@ -757,6 +867,7 @@ int cudss_t1_cap_trunc_gpu(
 
 int cudss_t1_chord_rhs_correct_gpu(
     double *d_b,
+    const double *d_b_C,
     const int *d_nl_csr_row,
     const int *d_nl_csr_col,
     const int *d_nl_csr_nlk,
@@ -774,7 +885,7 @@ int cudss_t1_chord_rhs_correct_gpu(
     const int block = 256;
     int grid = (n + block - 1) / block;
     k_chord_rhs_correct<<<grid, block, 0, stream>>>(
-        d_b, d_nl_csr_row, d_nl_csr_col, d_nl_csr_nlk,
+        d_b, d_b_C, d_nl_csr_row, d_nl_csr_col, d_nl_csr_nlk,
         d_Ax_NL_fac, d_Ax_NL_cur, d_x_prev,
         d_Ap, d_Ai, d_Ax_Clin, dag0, n);
     return (cudaGetLastError() == cudaSuccess) ? 0 : 1;
@@ -797,9 +908,11 @@ int cudss_t1_chord_res_infnorm_gpu(
     double abstol,
     double reltol,
     double vntol,
+    int check_conv,
     int n,
     double *d_block_res,
     double *d_block_dv,
+    double *d_block_nc,
     int max_blocks,
     double *d_out_stats,
     cudaStream_t stream)
@@ -813,10 +926,35 @@ int cudss_t1_chord_res_infnorm_gpu(
         d_nl_csr_row, d_nl_csr_col, d_nl_csr_nlk,
         d_Ax_NL_fac, d_Ax_NL_cur, d_x, d_x_prev,
         d_Ap, d_Ai, d_Ax_Clin, d_is_volt,
-        dag0, ag0_cur, abstol, reltol, vntol, n,
-        d_block_res, d_block_dv);
+        dag0, ag0_cur, abstol, reltol, vntol, check_conv, n,
+        d_block_res, d_block_dv, d_block_nc);
     k_chord_res_stage2<<<1, 256, 0, stream>>>(
-        d_block_res, d_block_dv, grid, d_out_stats);
+        d_block_res, d_block_dv, d_block_nc, grid, d_out_stats);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 1;
+}
+
+int cudss_t1_niconv_gpu(
+    const double *d_x,
+    const double *d_x_prev,
+    const unsigned char *d_is_volt,
+    double abstol,
+    double reltol,
+    double vntol,
+    int check_conv,
+    int n,
+    double *d_block_nc,
+    int max_blocks,
+    double *d_out_stats,
+    cudaStream_t stream)
+{
+    if (n <= 0) return 0;
+    const int block = 256;
+    int grid = (n + block - 1) / block;
+    if (grid > max_blocks) grid = max_blocks;
+    if (grid < 1) grid = 1;
+    k_niconv_stage1<<<grid, block, 0, stream>>>(
+        d_x, d_x_prev, d_is_volt, abstol, reltol, vntol, check_conv, n, d_block_nc);
+    k_niconv_stage2<<<1, 256, 0, stream>>>(d_block_nc, grid, d_out_stats);
     return (cudaGetLastError() == cudaSuccess) ? 0 : 1;
 }
 
