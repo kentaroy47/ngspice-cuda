@@ -726,11 +726,21 @@ static int cudss_klu_analyze(KLUmatrix *km)
     if (sp_env >= 0) {
         cudssConfigSet(ctx->config, CUDSS_CONFIG_USE_SUPERPANELS, &sp_env, sizeof(sp_env));
     }
-    int nd_lvl = cudss_env_int("NGSPICE_CUDSS_ND_LEVELS", -1);
-    if (nd_lvl < 0 && ctx->reord_alg == CUDSS_REORDERING_ALG_DEFAULT &&
+    int nd_lvl = -1;
+    {
+        const char *nd_env = getenv("NGSPICE_CUDSS_ND_LEVELS");
+        if (nd_env && nd_env[0] != '\0' &&
+            strcmp(nd_env, "auto") != 0 && strcmp(nd_env, "AUTO") != 0) {
+            nd_lvl = atoi(nd_env);
+        }
+    }
+    if (nd_lvl < 0 &&
+        (ctx->reord_alg == CUDSS_REORDERING_ALG_DEFAULT ||
+         ctx->reord_alg == CUDSS_REORDERING_ALG_NESTED_DISSECTION) &&
         ctx->n >= 15000 && ctx->n <= 100000) {
-        /* Empirically optimal ND depth for 15k-100k PEX matrices (-5% to -14% refac, lower fill) */
-        nd_lvl = 12;
+        /* Empirically optimal ND depth for 15k-100k PEX matrices (-5% to -14% refac, lower fill);
+         * guard dense 15k-25k meshes from over-partitioned leaves. */
+        nd_lvl = (ctx->n < 25000 && ctx->nz > 12 * ctx->n) ? 11 : 12;
     }
     if (nd_lvl > 0) {
         cudssConfigSet(ctx->config, CUDSS_CONFIG_ND_NLEVELS, &nd_lvl, sizeof(nd_lvl));
@@ -1839,7 +1849,7 @@ static void cudss_klu_t1_set_volt_mask_impl(KLUmatrix *km, const unsigned char *
         unsigned int old_nd = (km->KLUmatrixNodeCollapsingNewToOld)
                               ? km->KLUmatrixNodeCollapsingNewToOld[i + 1]
                               : (unsigned int) (i + 1);
-        h_mask[i] = (old_nd > 0 && (int) old_nd <= size) ? is_volt_1based[old_nd] : 1;
+        h_mask[i] = (old_nd > 0 && (int) old_nd <= size) ? is_volt_1based[old_nd] : 0;
     }
     if (!ctx->d_is_volt) {
         if (cudaMalloc((void **) &ctx->d_is_volt, (size_t) n) != cudaSuccess) {
@@ -1915,13 +1925,16 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
                         const double * __restrict__ h_cdiag = ctx->h_nl_cdiag;
                         const int * __restrict__ h_col_old  = ctx->h_nl_col_old;
                         const double * __restrict__ v_cur   = km->CUDSS_chord_vprev;
-                        const double * __restrict__ v_fac   = ctx->h_v_fac;
+                        const int use_step = (km->CUDSS_chord_iterno >= 2 &&
+                                              ctx->h_v_prev_iter_valid &&
+                                              ctx->h_v_prev_iter != NULL);
+                        const double * __restrict__ v_ref   = use_step ? ctx->h_v_prev_iter : ctx->h_v_fac;
                         const double jtol   = ctx->chord_jtol;
                         const double jfloor = ctx->chord_jfloor;
                         const double dtol   = ctx->chord_dtol;
-                        const double vtol   = ctx->chord_vtol;
+                        const double vtol   = (km->CUDSS_chord_iterno >= 2) ? ctx->chord_vtol : ctx->chord_vtol1;
                         const double abs_ag0 = fabs(ag0_cur);
-                        const int use_vtol  = (vtol > 0.0 && v_cur != NULL && v_fac != NULL && h_col_old != NULL);
+                        const int use_vtol  = (vtol > 0.0 && v_cur != NULL && v_ref != NULL && h_col_old != NULL);
                         int j_bad = 0;
 #ifdef USE_OMP
 #pragma omp parallel for if(nnz_nl >= 16384) schedule(static) reduction(|:j_bad)
@@ -1933,7 +1946,7 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
                             double tol = jtol * (fabs(f) + jfloor);
                             if (dtol > 0.0) tol += dtol * (h_gdiag[k] + abs_ag0 * h_cdiag[k]);
                             if (d > tol) {
-                                if (!use_vtol || d * fabs(v_cur[h_col_old[k]] - v_fac[h_col_old[k]]) > vtol)
+                                if (!use_vtol || d * fabs(v_cur[h_col_old[k]] - v_ref[h_col_old[k]]) > vtol)
                                     j_bad = 1;
                             }
                         }
@@ -2019,6 +2032,7 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
             if (cudss_t1_scatter_nl_and_gmin_gpu(ctx->d_Ax, ctx->d_nl_idx, ctx->d_Ax_NL,
                                                  save_fac_dev, nnz_nl, ctx->d_diag_idx, ctx->n_diag,
                                                  gmin_gpu, g_cudss_stream) != 0) {
+                ctx->chord_fac_valid = 0;
                 return 1;
             }
         } else {
@@ -2027,6 +2041,7 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
                                              km->CUDSS_t1_ag0, ctx->d_nl_idx, ctx->d_Ax_NL,
                                              save_fac_dev, ctx->nz, nnz_nl, ctx->d_diag_idx, ctx->n_diag,
                                              gmin_gpu, g_cudss_stream) != 0) {
+                ctx->chord_fac_valid = 0;
                 return 1;
             }
         }
@@ -2045,11 +2060,11 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
     }
     /* Note: if CUDSS_t1_load_mode == 3, d_Ax is already up-to-date on GPU (e.g. E_SINGULAR retry) */
 
-    int phase = (full_factor || !ctx->has_factored)
+    int phase = (full_factor || !ctx->has_factored || ctx->need_reanalyze)
                 ? CUDSS_PHASE_FACTORIZATION
                 : CUDSS_PHASE_REFACTORIZATION;
 
-    /* Auto-heal stale MC64 matching if a previous singular DC-OP iteration produced NaN */
+    /* Auto-heal stale MC64 matching if a previous singular iteration triggered Recovery 3 */
     if (ctx->need_reanalyze && phase == CUDSS_PHASE_FACTORIZATION) {
         cudssStatus_t st_a = cudssExecute(g_cudss_handle, CUDSS_PHASE_ANALYSIS,
                                           ctx->config, ctx->data, ctx->matA, ctx->matX, ctx->matB);
@@ -2068,6 +2083,7 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
         if (ctx->profile_gpu) cudaEventRecord(ctx->ev_t2, g_cudss_stream);
         if (st != CUDSS_STATUS_SUCCESS) {
             cudaStreamSynchronize(g_cudss_stream);
+            ctx->chord_fac_valid = 0;
             ctx->n_singular++;
             if (km->KLUmatrixCommon) km->KLUmatrixCommon->status = KLU_SINGULAR;
             return E_SINGULAR;
@@ -2118,6 +2134,7 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
     }
 
     if (st != CUDSS_STATUS_SUCCESS || info != 0) {
+        ctx->chord_fac_valid = 0;
         ctx->n_singular++;
         if (km->KLUmatrixCommon) {
             km->KLUmatrixCommon->status = KLU_SINGULAR;
@@ -2138,7 +2155,7 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
     return 0;
 }
 
-static int cudss_klu_solve(KLUmatrix *km)
+static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
 {
     CudssKluCtx *ctx = (CudssKluCtx *) km->CUDSSctx;
     double *b_copy = NULL;
@@ -2159,10 +2176,10 @@ static int cudss_klu_solve(KLUmatrix *km)
         return 0;
     }
 
-    /* Tier L2-C: Zero-copy double-buffered d_x_prev swap on NR iter >= 2! */
+    /* Tier L2-C: Zero-copy double-buffered d_x_prev swap on transient NR iter >= 2! */
     int has_d_x_prev = 0;
     if (ctx->d_x_prev && ctx->d_x_prev_ready &&
-        km->CUDSS_chord_iterno >= 2 && km->CUDSS_chord_allow > 0) {
+        km->CUDSS_chord_iterno >= 2 && km->CUDSS_is_tran) {
         double *tmp_x = ctx->d_x_prev;
         ctx->d_x_prev = ctx->d_x;
         ctx->d_x = tmp_x;
@@ -2230,7 +2247,7 @@ static int cudss_klu_solve(KLUmatrix *km)
     double c_reltol = (km->CUDSS_chord_reltol > 0.0) ? km->CUDSS_chord_reltol : 1.0e-3;
     double c_vntol  = (km->CUDSS_chord_vntol  > 0.0) ? km->CUDSS_chord_vntol  : 1.0e-6;
     int check_conv_gpu = (ctx->gpu_niconv_en && has_d_x_prev &&
-                          km->CUDSS_chord_iterno >= 2 && km->CUDSS_chord_allow > 0 &&
+                          km->CUDSS_chord_iterno >= 2 && km->CUDSS_is_tran &&
                           ctx->d_is_volt != NULL);
     int did_gpu_stats = 0;
 
@@ -2317,6 +2334,12 @@ static int cudss_klu_solve(KLUmatrix *km)
             if (max_res > rtol) {
                 km->CUDSS_chord_res_fail = 1;
                 ctx->n_chord_res_fail++;
+                /* Rank #1A: If nodal voltage/current delta already converged (nc_flag < 0.5)
+                 * and ONLY stale-Jacobian KCL residual blocked acceptance, force an immediate
+                 * fresh refactor on the next iteration instead of wasting another Chord solve. */
+                if (check_conv_gpu && did_gpu_stats == 2 && ctx->h_chord_stats[2] < 0.5) {
+                    ctx->chord_force_refac = 1;
+                }
             }
             if ((km->CUDSS_chord_iterno >= 2 && max_res > ctx->chord_stall_res) ||
                 (max_res > 1.0e4) ||
@@ -2333,15 +2356,35 @@ static int cudss_klu_solve(KLUmatrix *km)
             ctx->chord_prev_res = 1.0e30;
         }
     }
+    int chord_rec_rhs_ok = 1;
     if (!ok && was_chord && ctx->t1_gpu_ready) {
-        /* Assemble current d_Ax and restore uncorrected d_b (including d_b_C) for cold recovery */
+        /* BUG-1 fix: Assemble exact current d_Ax AND restore uncorrected d_b (b_cur + d_b_C)
+         * from untouched host_rhs before Recovery 2 solves A_cur * x = b_cur + d_b_C! */
         km->CUDSS_gpu_niconv_valid = 0;
         cudss_t1_assemble_matrix_gpu(ctx->d_Ax, ctx->d_Ax_Gconst, ctx->d_Ax_Clin,
                                      ctx->chord_cur_ag0, ctx->d_nl_idx, ctx->d_Ax_NL,
                                      NULL, ctx->nz, ctx->nnz_nl, ctx->d_diag_idx, ctx->n_diag,
                                      ctx->chord_cur_gmin, g_cudss_stream);
-        /* Note: KLUmatrixIntermediate was overwritten by bad d_x above; copy would be stale if !ok,
-         * so force host KLU recovery via Recovery 3 -> NIiter retries cleanly if Chord diverged to NaN. */
+        if (host_rhs != NULL) {
+            if (km->CUDSS_t1_ident_map) {
+                memcpy(km->KLUmatrixIntermediate, host_rhs + 1, (size_t) ctx->n * sizeof(double));
+            } else {
+                for (int i = 0; i < ctx->n; ++i) {
+                    unsigned int old_nd = km->KLUmatrixNodeCollapsingNewToOld[i + 1];
+                    km->KLUmatrixIntermediate[i] = (old_nd != 0) ? host_rhs[old_nd] : 0.0;
+                }
+            }
+            if (cudaMemcpyAsync(ctx->d_b, km->KLUmatrixIntermediate,
+                                (size_t) ctx->n * sizeof(double),
+                                cudaMemcpyHostToDevice, g_cudss_stream) != cudaSuccess) {
+                chord_rec_rhs_ok = 0;
+            } else if (d_b_C_ptr != NULL &&
+                       cudss_t1_vec_add_inplace_gpu(ctx->d_b, d_b_C_ptr, ctx->n, g_cudss_stream) != 0) {
+                chord_rec_rhs_ok = 0;
+            }
+        } else {
+            chord_rec_rhs_ok = 0;
+        }
         was_async = 0;
         ctx->t1_lin_preassembled = 0;
         ctx->chord_fac_valid = 0;
@@ -2390,8 +2433,8 @@ static int cudss_klu_solve(KLUmatrix *km)
             }
         }
 
-        /* Recovery 2: Re-run ANALYSIS + FACTORIZATION + SOLVE on current d_Ax (heals stale DC-OP matching) */
-        if (!ok) {
+        /* Recovery 2: Re-run ANALYSIS + FACTORIZATION + SOLVE on current d_Ax & exact d_b */
+        if (!ok && chord_rec_rhs_ok) {
             cudssStatus_t st_a = cudssExecute(g_cudss_handle, CUDSS_PHASE_ANALYSIS,
                                               ctx->config, ctx->data, ctx->matA, ctx->matX, ctx->matB);
             if (st_a == CUDSS_STATUS_SUCCESS) {
@@ -2456,7 +2499,7 @@ static int cudss_klu_solve(KLUmatrix *km)
         free(tmp_ax); free(ax); free(b_copy);
     }
 
-    ctx->d_x_prev_ready = (ok && km->CUDSS_chord_allow > 0) ? 1 : 0;
+    ctx->d_x_prev_ready = (ok && km->CUDSS_is_tran) ? 1 : 0;
     ctx->n_solve++;
     return 1;
 }

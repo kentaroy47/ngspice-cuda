@@ -357,7 +357,6 @@ struct alignas(64) B4v5Simd8Chunk {
     int has_isub;
     int has_poly;
     int has_a1;
-    unsigned long long last_epoch; /* Tier L1-B3: same-timestep strict bypass validity epoch */
 
     /* Integer node & state indices */
     int dNodePrime[8], gNodePrime[8], sNodePrime[8], bNodePrime[8];
@@ -468,12 +467,6 @@ static B4v5Simd8Plan &b4v5_get_plan() {
 static int g_simd8_en = -1;
 static int g_simd8_verify = -1;
 static int g_simd8_verify_cnt = 0;
-static int g_simd8_bypass = -1;
-static double g_simd8_bypass_scale = 0.1;
-static unsigned long long g_simd8_epoch = 1;
-static double g_simd8_last_time = -1.0;
-static double g_simd8_last_delta = -1.0;
-static double g_simd8_last_ag0 = -1.0;
 
 static void b4v5_simd8_init_env() {
     if (g_simd8_en >= 0) return;
@@ -481,13 +474,6 @@ static void b4v5_simd8_init_env() {
     g_simd8_en = (e && e[0] == '0') ? 0 : 1;
     const char *ev = std::getenv("NGSPICE_BSIM4_SIMD8_VERIFY");
     g_simd8_verify = (ev && ev[0] != '\0' && ev[0] != '0') ? 1 : 0;
-    const char *eb = std::getenv("NGSPICE_BSIM4_BYPASS");
-    g_simd8_bypass = (eb && eb[0] != '\0') ? (std::atoi(eb) != 0 ? 1 : 0) : 0;
-    const char *es = std::getenv("NGSPICE_BSIM4_BYPASS_SCALE");
-    if (es && es[0] != '\0') {
-        double v = std::atof(es);
-        if (v > 0.0 && v <= 1.0) g_simd8_bypass_scale = v;
-    }
 }
 
 static bool is_eligible(BSIM4v5instance *h, BSIM4v5model *m) {
@@ -827,7 +813,7 @@ static void build_plan(BSIM4v5model *head, CKTcircuit *ckt, unsigned long long g
 
 template <int T_RBODY, int T_RDS, int T_IGC, int T_IGB>
 [[gnu::noinline]]
-static int eval_chunk_simd8_tpl(B4v5Simd8Chunk * __restrict__ c, CKTcircuit *ckt, unsigned long long cur_epoch) {
+static int eval_chunk_simd8_tpl(B4v5Simd8Chunk * __restrict__ c, CKTcircuit *ckt) {
     const double * __restrict__ rhsOld = ckt->CKTrhsOld;
     double * __restrict__ s0 = ckt->CKTstate0;
     const double * __restrict__ s1 = ckt->CKTstate1;
@@ -852,63 +838,6 @@ static int eval_chunk_simd8_tpl(B4v5Simd8Chunk * __restrict__ c, CKTcircuit *ckt
     const int rdsMod   = (T_RDS   >= 0) ? T_RDS   : c->rdsMod;
     const int igcMod   = (T_IGC   >= 0) ? T_IGC   : c->igcMod;
     const int igbMod   = (T_IGB   >= 0) ? T_IGB   : c->igbMod;
-
-    /* Tier L1-B3: Strict same-timestep (MODEINITFLOAT) 8-lane chunk bypass */
-    const int can_bypass = (g_simd8_bypass && cur_epoch != 0 && c->last_epoch == cur_epoch &&
-                            !is_pred_secant && !is_pred_rhs);
-    if (can_bypass) {
-        const double byp_s  = g_simd8_bypass_scale;
-        const double reltol = ckt->CKTreltol;
-        const double vntol  = ckt->CKTvoltTol;
-        const double abstol = ckt->CKTabstol;
-        int all_ok = 1;
-        for (int l = 0; l < 8; ++l) {
-            BSIM4v5instance *h = c->inst[l];
-            double tp = c->type[l];
-            double vsp = rhsOld[c->sNodePrime[l]];
-            double vds = tp * (rhsOld[c->dNodePrime[l]] - vsp);
-            double vgs = tp * (rhsOld[c->gNodePrime[l]] - vsp);
-            double vbs = tp * (rhsOld[c->bNodePrime[l]] - vsp);
-            double vds0 = s0[c->st_vds[l]];
-            double vgs0 = s0[c->st_vgs[l]];
-            double vbs0 = s0[c->st_vbs[l]];
-            double dvds = vds - vds0, dvgs = vgs - vgs0, dvbs = vbs - vbs0;
-            if (((vds >= 0.0) != (vds0 >= 0.0)) ||
-                std::fabs(dvds) > byp_s * (reltol * std::fmax(std::fabs(vds), std::fabs(vds0)) + vntol) ||
-                std::fabs(dvgs) > byp_s * (reltol * std::fmax(std::fabs(vgs), std::fabs(vgs0)) + vntol) ||
-                std::fabs(dvbs) > byp_s * (reltol * std::fmax(std::fabs(vbs), std::fabs(vbs0)) + vntol)) {
-                all_ok = 0; break;
-            }
-            if (rbodyMod) {
-                double vdbs = tp * (rhsOld[c->dbNode[l]] - vsp);
-                double vsbs = tp * (rhsOld[c->sbNode[l]] - vsp);
-                double vdbs0 = s0[c->st_vdbs[l]];
-                double vsbs0 = s0[c->st_vsbs[l]];
-                if (std::fabs(vdbs - vdbs0) > byp_s * (reltol * std::fmax(std::fabs(vdbs), std::fabs(vdbs0)) + vntol) ||
-                    std::fabs(vsbs - vsbs0) > byp_s * (reltol * std::fmax(std::fabs(vsbs), std::fabs(vsbs0)) + vntol)) {
-                    all_ok = 0; break;
-                }
-            }
-            if (rdsMod) {
-                double vses = tp * (rhsOld[c->sNode[l]] - vsp);
-                double vdes = tp * (rhsOld[c->dNode[l]] - vsp);
-                double vses0 = s0[c->st_vses[l]];
-                double vdes0 = s0[c->st_vdes[l]];
-                if (std::fabs(vses - vses0) > byp_s * (reltol * std::fmax(std::fabs(vses), std::fabs(vses0)) + vntol) ||
-                    std::fabs(vdes - vdes0) > byp_s * (reltol * std::fmax(std::fabs(vdes), std::fabs(vdes0)) + vntol)) {
-                    all_ok = 0; break;
-                }
-            }
-            double dvmax = std::fmax(std::fabs(dvds), std::fmax(std::fabs(dvgs), std::fabs(dvbs)));
-            double g_eff = std::fabs(h->BSIM4v5gm) + std::fabs(h->BSIM4v5gds) + std::fabs(h->BSIM4v5gmbs)
-                         + std::fabs(ag0_s) * (c->CoxWL[l] + 2.0e-15);
-            double i_ref = std::fabs(h->BSIM4v5cd) + std::fabs(s0[c->st_cqg[l]]) + std::fabs(s0[c->st_cqd[l]]);
-            if (g_eff * dvmax > byp_s * (reltol * i_ref + abstol)) {
-                all_ok = 0; break;
-            }
-        }
-        if (all_ok) return OK;
-    }
 
     alignas(64) double vds_a[8], vgs_a[8], vbs_a[8], vbd_a[8];
     alignas(64) double vdbs_a[8], vdbd_a[8], vsbs_a[8], vses_a[8], vdes_a[8];
@@ -2925,22 +2854,19 @@ static int eval_chunk_simd8_tpl(B4v5Simd8Chunk * __restrict__ c, CKTcircuit *ckt
             h->BSIM4v5_95 = m95[l];
         }
     }
-    int any_lim = 0;
-    for (int l = 0; l < 8; ++l) if (check_a[l] != 0) { any_lim = 1; break; }
-    c->last_epoch = (!any_lim) ? cur_epoch : 0ULL;
     return OK;
 }
 
-static inline int eval_chunk_simd8(B4v5Simd8Chunk * __restrict__ c, CKTcircuit *ckt, unsigned long long cur_epoch) {
+static inline int eval_chunk_simd8(B4v5Simd8Chunk * __restrict__ c, CKTcircuit *ckt) {
     if (c->rbodyMod == 1 && c->rdsMod == 0 && c->igcMod == 0 && c->igbMod == 0)
-        return eval_chunk_simd8_tpl<1, 0, 0, 0>(c, ckt, cur_epoch);
+        return eval_chunk_simd8_tpl<1, 0, 0, 0>(c, ckt);
     if (c->rbodyMod == 0 && c->rdsMod == 1 && c->igcMod == 1 && c->igbMod == 1)
-        return eval_chunk_simd8_tpl<0, 1, 1, 1>(c, ckt, cur_epoch);
+        return eval_chunk_simd8_tpl<0, 1, 1, 1>(c, ckt);
     if (c->rbodyMod == 0 && c->rdsMod == 0 && c->igcMod == 0 && c->igbMod == 0)
-        return eval_chunk_simd8_tpl<0, 0, 0, 0>(c, ckt, cur_epoch);
+        return eval_chunk_simd8_tpl<0, 0, 0, 0>(c, ckt);
     if (c->rbodyMod == 0 && c->rdsMod == 1 && c->igcMod == 0 && c->igbMod == 0)
-        return eval_chunk_simd8_tpl<0, 1, 0, 0>(c, ckt, cur_epoch);
-    return eval_chunk_simd8_tpl<-1, -1, -1, -1>(c, ckt, cur_epoch);
+        return eval_chunk_simd8_tpl<0, 1, 0, 0>(c, ckt);
+    return eval_chunk_simd8_tpl<-1, -1, -1, -1>(c, ckt);
 }
 
 static void verify_chunk_against_scalar(B4v5Simd8Chunk *c, CKTcircuit *ckt, double &max_rel, double &max_abs, int &n_bad) {
@@ -2991,7 +2917,7 @@ static void verify_chunk_against_scalar(B4v5Simd8Chunk *c, CKTcircuit *ckt, doub
     }
 
     /* Run SIMD8 */
-    eval_chunk_simd8(c, ckt, 0ULL);
+    eval_chunk_simd8(c, ckt);
 
     static const char *fnames[34] = {
         "cd","gm","gds","gmbs","rhsdP","rhsgP","rhsbP","rhssP",
@@ -3052,21 +2978,8 @@ static __attribute__((noinline)) int BSIM4v5_simd8_load_omp_only_avx512(
         g_plan.first_inst != head->BSIM4v5InstanceArray[0] ||
         g_plan.inst_count != head->BSIM4v5InstCount) {
         build_plan(head, ckt, cur_gen);
-        g_simd8_epoch++;
     }
     if (g_plan.chunks.empty()) return -1;
-
-    /* Bump bypass epoch on any new timestep, retry, predictor step, or ag0 change */
-    if ((ckt->CKTmode & MODEINITPRED) ||
-        ckt->CKTtime != g_simd8_last_time ||
-        ckt->CKTdelta != g_simd8_last_delta ||
-        ckt->CKTag[0] != g_simd8_last_ag0) {
-        g_simd8_epoch++;
-        g_simd8_last_time  = ckt->CKTtime;
-        g_simd8_last_delta = ckt->CKTdelta;
-        g_simd8_last_ag0   = ckt->CKTag[0];
-    }
-    const unsigned long long cur_epoch = g_simd8_epoch;
 
     const int n_chunks = (int) g_plan.chunks.size();
     const int n_fb = (int) g_plan.fallback.size();
@@ -3094,7 +3007,7 @@ static __attribute__((noinline)) int BSIM4v5_simd8_load_omp_only_avx512(
         {
 #pragma omp for schedule(guided, 4) nowait
             for (int ci = 0; ci < n_chunks; ++ci) {
-                int e = eval_chunk_simd8(g_plan.chunks[ci], ckt, cur_epoch);
+                int e = eval_chunk_simd8(g_plan.chunks[ci], ckt);
                 if (e) {
 #pragma omp atomic write
                     error = e;
@@ -3117,7 +3030,7 @@ static __attribute__((noinline)) int BSIM4v5_simd8_load_omp_only_avx512(
         }
     } else {
         for (int ci = 0; ci < n_chunks; ++ci) {
-            int e = eval_chunk_simd8(g_plan.chunks[ci], ckt, cur_epoch);
+            int e = eval_chunk_simd8(g_plan.chunks[ci], ckt);
             if (e) error = e;
         }
         for (int fi = 0; fi < n_fb; ++fi) {

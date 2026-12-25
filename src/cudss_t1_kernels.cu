@@ -467,7 +467,7 @@ __global__ void k_chord_res_stage1(
     for (int row = idx; row < n; row += stride) {
         double xv = d_x[row];
         double xp = d_x_prev[row];
-        if (!isfinite(xv)) {
+        if (!isfinite(xv) || !isfinite(xp)) {
             max_nres = 1.0e300;
             max_dv   = 1.0e300;
             max_nc   = 2.0;
@@ -624,6 +624,10 @@ __global__ void k_niconv_stage1(
         }
         if (check_conv && max_nc < 1.0) {
             double xp = d_x_prev[row];
+            if (!isfinite(xp)) {
+                max_nc = 2.0;
+                break;
+            }
             int is_volt = (d_is_volt != NULL) ? (int) d_is_volt[row] : 1;
             double ntol = reltol * fmax(fabs(xv), fabs(xp)) + (is_volt ? vntol : abstol);
             if (fabs(xv - xp) > ntol) max_nc = 1.0;
