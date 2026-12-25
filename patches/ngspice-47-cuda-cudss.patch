@@ -1572,7 +1572,7 @@
                  }
  #endif
  
-@@ -149,7 +158,31 @@
+@@ -149,7 +158,34 @@
  
  #ifdef KLU
                  if (ckt->CKTkluMODE) {
@@ -1581,13 +1581,16 @@
 +                        !(ckt->CKTmode & (MODEDC | MODEAC | MODEINITJCT | MODEINITFIX | MODEINITTRAN))) ? 1 : 0;
                      ckt->CKTmatrix->SMPkluMatrix->KLUloadDiagGmin = 1 ;
 +                    ckt->CKTmatrix->SMPkluMatrix->CUDSS_is_tran = is_tran_iter;
-+                    if (is_tran_iter && (ckt->CKTnoncon == 0)) {
-+                        if (ckt->CKTmode & MODEINITFLOAT) {
++                    if (is_tran_iter) {
++                        if ((ckt->CKTnoncon == 0) && (ckt->CKTmode & MODEINITFLOAT)) {
 +                            ckt->CKTmatrix->SMPkluMatrix->CUDSS_chord_allow = 1;
-+                        } else if ((ckt->CKTmode & MODEINITPRED) &&
++                        } else if ((ckt->CKTnoncon == 0) && (ckt->CKTmode & MODEINITPRED) &&
 +                                   ckt->CKTmatrix->SMPkluMatrix->CUDSS_gear_pred_active &&
 +                                   ckt->CKTmatrix->SMPkluMatrix->CUDSS_pred_all_rhsold) {
 +                            ckt->CKTmatrix->SMPkluMatrix->CUDSS_chord_allow = 2;
++                        } else if (ckt->CKTmode & (MODEINITFLOAT | MODEINITPRED)) {
++                            /* Mode 3: Exact-Newton Krylov only (never loose m=0 Chord) */
++                            ckt->CKTmatrix->SMPkluMatrix->CUDSS_chord_allow = 3;
 +                        } else {
 +                            ckt->CKTmatrix->SMPkluMatrix->CUDSS_chord_allow = 0;
 +                        }
@@ -1604,7 +1607,7 @@
                  }
  #endif
  
-@@ -244,11 +277,18 @@
+@@ -244,11 +280,18 @@
  
              /* moved it to here as if xspice is included then CKTload changes
                 CKTnumStates the first time it is run */
@@ -1628,7 +1631,7 @@
  
              startTime = SPfrontEnd->IFseconds();
              SMPsolve(ckt->CKTmatrix, ckt->CKTrhs, ckt->CKTrhsSpare);
-@@ -284,10 +324,17 @@
+@@ -284,10 +327,17 @@
                  return(E_ITERLIM);
              }
  
@@ -3031,7 +3034,7 @@
  #if defined SHARED_MODULE
          redostep = 1;
  #endif
-@@ -681,9 +781,86 @@
+@@ -681,9 +781,103 @@
          ckt->CKTtime += ckt->CKTdelta;
          ckt->CKTdeltaOld[0]=ckt->CKTdelta;
          NIcomCof(ckt);
@@ -3042,7 +3045,25 @@
 +        }
 +#endif
  #ifdef PREDICTOR
-         error = NIpred(ckt);
+-        error = NIpred(ckt);
++        {
++            int skip_nipred = 0;
++#if defined(KLU) && defined(NGSPICE_CUDSS) && !defined(NEWPRED)
++            if (gear_pred_en && !ckt->CKTnewtrunc &&
++                ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix) {
++                KLUmatrix *km_sp = ckt->CKTmatrix->SMPkluMatrix;
++                if (km_sp->CUDSSctx != NULL && km_sp->CUDSS_pred_all_rhsold &&
++                    km_sp->CUDSS_pred_gen == ngspice_ckt_cache_gen() &&
++                    (ckt->CKTmode & MODEINITPRED) && km_sp->CUDSS_pred_hist >= 2 &&
++                    ckt->CKTdeltaOld[1] > 0.0 && km_sp->CUDSS_pred_sol[0] && km_sp->CUDSS_pred_sol[1]) {
++                    skip_nipred = 1;
++                }
++            }
++#endif
++            if (!skip_nipred) {
++                error = NIpred(ckt);
++            }
++        }
  #endif /* PREDICTOR */
 +#if defined(KLU) && defined(NGSPICE_CUDSS)
 +        if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix) {
@@ -3118,7 +3139,7 @@
          save_mode = ckt->CKTmode;
          save_order = ckt->CKTorder;
  #ifdef XSPICE
-@@ -708,6 +885,25 @@
+@@ -708,6 +902,25 @@
          /* Central solver step */
          converged = NIiter(ckt,ckt->CKTtranMaxIter);
  
@@ -3144,7 +3165,7 @@
          ckt->CKTstat->STATtimePts ++;
          ckt->CKTmode = (ckt->CKTmode&MODEUIC)|MODETRAN | MODEINITPRED;
          if(firsttime && ckt->CKTstate1 && ckt->CKTstate2 && ckt->CKTstate3) {
-@@ -715,9 +911,21 @@
+@@ -715,9 +928,21 @@
                     (size_t) ckt->CKTnumStates * sizeof(double));
              memcpy(ckt->CKTstate3, ckt->CKTstate1,
                     (size_t) ckt->CKTnumStates * sizeof(double));
@@ -3166,7 +3187,7 @@
                  return(converged);
          }
  
-@@ -774,8 +982,13 @@
+@@ -774,8 +999,13 @@
                      ckt->CKTmode = save_mode;
                      ckt->CKTorder = save_order;
                      error = CKTsenDCtran (ckt);
@@ -3181,7 +3202,7 @@
  
                      ckt->CKTmode = save1;
                      ckt->CKTorder = save2;
-@@ -796,6 +1009,10 @@
+@@ -796,6 +1026,10 @@
              error = CKTtrunc(ckt,&newdelta);
              if(error) {
                  UPDATE_STATS(DOING_TRAN);
@@ -3192,7 +3213,7 @@
                  return(error);
              }
              if (newdelta > .9 * ckt->CKTdelta) {
-@@ -825,6 +1042,10 @@
+@@ -825,6 +1059,10 @@
                      error = CKTtrunc(ckt, &newdelta);
                      if (error) {
                          UPDATE_STATS(DOING_TRAN);
@@ -3203,7 +3224,7 @@
                          return(error);
                      }
                      if (newdelta <= 1.05 * ckt->CKTdelta) {
-@@ -832,7 +1053,27 @@
+@@ -832,7 +1070,27 @@
                      }
                  }
                  /* time point OK  - 630 */
@@ -3232,7 +3253,7 @@
  
  #ifdef NDEV
                  if (!ft_norefprint) {
-@@ -861,8 +1102,13 @@
+@@ -861,8 +1119,13 @@
                      ckt->CKTmode = save_mode;
                      ckt->CKTorder = save_order;
                      error = CKTsenDCtran(ckt);
@@ -3247,7 +3268,7 @@
  
                      ckt->CKTmode = save1;
                      ckt->CKTorder = save2;
-@@ -886,7 +1132,12 @@
+@@ -886,7 +1149,12 @@
  #else
                  redostep = 1;
  #endif
@@ -3261,7 +3282,7 @@
  #ifdef STEPDEBUG
                  (void)printf(
                      "delta set to truncation error result: point rejected\n");
-@@ -910,6 +1161,10 @@
+@@ -910,6 +1178,10 @@
                  UPDATE_STATS(0);
                  ckt->CKTag[0] = ckt->CKTag[1] = 0.;
                  /* return upon convergence failure */

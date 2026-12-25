@@ -41,7 +41,7 @@
   - **SKY130 11-bit SAR Design 1 (`N=38.3k`, 256-pt FFT)**: **`43.3 min`** Unmodified (**beats 16T Commercial High-Perf `44.9 min` even 100% unmodified on 1 GPU at matched `reltol=3e-4`!**) / **`32.1 min`** `rcr_p05` (**`1.40×`** vs. 16T High-Perf, **`~90–168×`** est. CPU KLU, `256/256 <= 1 LSB`, `RMS 0.38 LSB`).
   - **SKY130 11-bit SAR Design 2 (63.8 dB, `N=33.5k`, 256-pt FFT)**: **`40.2 min`** Unmodified (**`2.61×`** vs. 16T `runlvl=5, delmax=50p` signoff deck `104.9 min`, `248/256` exact, `256/256 <= 1 LSB`, `63.54 dB`) / **`30.8 min`** `rcr_p05` (**`3.41×`** vs. 16T signoff deck, `256/256 <= 1 LSB`, `63.66 dB`).
 
-## Phase 3A — Native `.ac` & `.noise` Complex UBatch + Unified `conservative` / `moderate` / `liberal` Presets (v0.6, Current Release)
+## Phase 3A — Native `.ac` & `.noise` Complex UBatch + Unified `conservative` / `moderate` / `liberal` Presets (v0.6, Completed)
 - **Native Integrated GPU `.ac` & `.noise` (`CUDA_C_64F` Uniform-Batch)**:
   - Integrated directly into `acan.c`, `noisean.c`, `klusmp.c`, `cudss_klu_hook.h`, and `cudss_t1_kernels.cu` (2D grid `k_build_complex_affine_batch`).
   - **2-Endpoint + CSC Column-Norm Affine Probe**: Evaluates `Y(w_a), Y(w_b)` at actual sweep endpoints (zero `omega=0` division hazards) with column 1-norm tolerance (handling BSIM4 cancelled-C FP64 rounding), building all `F` complex matrices directly in VRAM (`affine=1`) with seamless general fallback for transmission lines / NQS models.
@@ -49,9 +49,21 @@
   - **Upstream KLU `.noise` & `rshunt` Fixes + OpenMP `RESnoise`**: Fixed `SMPcaSolve` (`klu_z_tsolve` unconjugated transpose + node-collapsing support), `CKTacLoad` complex `rshunt` pointer remapping, `KLUmatrixNrhs` pre-collapse allocation sizing, and `DEVbindCSCComplexToReal` restoration on all exits — enabling native KLU `.noise` even in non-CUDA builds.
   - **Verified Speedup & Accuracy (`F = 201`, `10 Hz – 1 GHz`)**: PDK-free `large` (`35.6k`, `lu_nnz=6.00M`) **`60×` `.ac` (`4.74 s`) / `59×` `.noise` (`4.86 s`, `max_rel = 9.3e-9`)**; ASAP7 7nm OSDI `medium` (`14.2k`) **`1.00 s` / `1.03 s` (`≤ 9.9e-9`)**; SKY130 SAR (`38.3k–42.2k`) **`0.53 s` `.ac` / `0.62 s` `.noise`** (vs. `2,150 s` SPARSE 1.3).
 - **Unified Accuracy Presets (`NGSPICE_CUDSS_PRESET=conservative | moderate | liberal`)**:
-  - Defaults to **`moderate`** on GPU (`N >= MIN_N`), unifying out-of-the-box speedups (**`209×`** Ada / **`186×`** BW on `bench_pex_large`, **`181×`** on SKY130 DSM `53.8k` with `mean RMS 0.056 mV`, **`132×`** on ASAP7 7nm `medium`) while keeping `NGSPICE_CUDSS=0`, `.option sparse`, `optran` (`CUDSS_in_dctran`), and small schematics (`N < MIN_N`) 100% stock `ngspice-47`.
+  - Defaults to **`moderate`** on GPU (`N >= MIN_N`), keeping `NGSPICE_CUDSS=0`, `.option sparse`, `optran` (`CUDSS_in_dctran`), and small schematics (`N < MIN_N`) 100% stock `ngspice-47`.
 
-## Phase 3B / 3C — Multi-Corner Uniform Batch & GPU-Resident Compact Models (v0.7–v1.0)
-- **GPU-Resident `BSIM4v5` + VRAM-Resident NR Loop**: Evaluate compact models directly on GPU and keep `d_x`, `d_b`, `d_Ax` on-GPU across NR iterations until GPU `NIconvTest` converges, targeting `1.35×–1.8×` additional 1-GPU `.tran` speedup on active-heavy PEX (`lu_nnz < 1M`).
-- **Multi-GPU / Single-GPU Multi-Corner Uniform-Batch Daemon**: Aggregate `B = 16..200` identical-topology circuits (PVT corners, Monte Carlo, `trannoise` seeds) into `cuDSS` Uniform Batch (`4×–10×` throughput, hiding single-circuit L2 elimination-tree latency).
-- **OpenVAF/OSDI → NVPTX Analytical FP64 Models + Stateless `cuRAND Philox` Transient Noise**: Keep full analytical FP64 accuracy across arbitrary Verilog-A PDKs (`BSIM-CMG`, `PSP`, `HICUM`).
+## Phase 3B — Tier L2-K Matrix-Free Stale-LU Right-GMRES & 1-GPU Multi-Corner Runner (v0.7, Current Release)
+- **Tier L2-K Row-Weighted Matrix-Free Stale-LU Right-GMRES (`NGSPICE_CUDSS_GMRES=1`)**:
+  - Exploits the `5×–21×` GPU `Refactor / Solve` latency ratio on high-fill PEX by applying stale `cuDSS` LU factors (`P = A_fac`) as a right preconditioner inside a SPICE-tolerance row-weighted (`W = diag(1/tol_i)`) matrix-free CGS2 Arnoldi GMRES(`m ≤ 6`) loop entirely on GPU, using the exact compact NL delta (`A_cur - A_fac`) with zero extra `cuDSS` matrix assembly.
+  - **Online `R_est = T_refac / T_solve` Calibration & Self-Adaptive Gating**: Calibrates actual GPU `Refactor / Solve` ratio per circuit after cold warmup, applies `R_est ≥ 7.0` `jtol`-bypass gating, `R_est ≥ 4.0` rescue gating, Eisenstat-Walker Inexact-Newton gating (`volt_conv || stalling`), 2-competitive ski-rental refresh policy, and seamless zero-`CKTload` in-place GPU Refactor+Solve fallback on low-fill circuits or stalled Krylov steps.
+  - **Universal Exact-Newton (`conservative`) + High-Fill `moderate` Speedups**:
+    - PDK-free `large` (`35.6k`, `lu=6.48M`): `moderate` **`2.25 s` (`324×` vs. CPU KLU on Ada, `99.3%` GMRES ok) / `2.84 s` (`267×` on BW)**; `conservative` **`4.25 s` (`2.49×` faster than v0.6, `2.3 µV` RMS)**.
+    - ASAP7 7nm FinFET OSDI (`BSIM-CMG 107.0`, Blackwell): `large` **`3.15 s` (`1.31×` vs. v0.6, `95.3%` GMRES ok)**; `xlarge` (`60.4k`, `lu=11.97M`) **`5.13 s` (`1.52×` vs. v0.6, `87.9%` refactors skipped, `94.5%` GMRES ok)** and `conservative` **`8.56 s` (`2.35×` vs. v0.6)**.
+    - SKY130 15-Level DSM (`53.8k`, Ada): `moderate` **`5.73 s` (`182×`, `mean RMS = 0.056 mV`)**, `conservative` **`8.94 s` (`1.34×` vs. v0.6, `0.0000 mV` exact RMS)**; SKY130 SAR D1/D2 `conservative` **`1.28×` / `1.11×` faster** than v0.6 with `5/5 ≤ 1 LSB`.
+- **Auto `ND_LEVELS=11` (`15k ≤ N < 45k`), `NIpred` De-Duplication & Carbon Hardening**:
+  - Auto-selects `ND_NLEVELS = 11` for `15k ≤ N < 45k` (`.tran` + `.ac`/`.noise`), eliminates redundant `NIpred` passes under `GEAR_PRED=1`, and hardens `GPU_NICONV=0` fallback safety, capped `cscale` tolerances, strict pointer aliasing, and Recovery 3 state cleanup across Ada, Blackwell `x86-64-v3`, and stock non-CUDA CPU KLU builds.
+- **1-GPU Concurrent Multi-Corner / Monte-Carlo Runner (`scripts/ngspice_cuda_batch.py`)**:
+  - Empirically rejected lockstep `cuDSS` Uniform-Batch transient daemons (where divergent adaptive timesteps and `0.70^B` simultaneous refactor collapses negate batching gains), shipping a zero-dependency concurrent multi-process runner with automatic `OMP_NUM_THREADS` partitioning and shared `cuDSS` JIT cache (`2.32×` 1-GPU throughput at `B=4` on medium-fill ADC PEX under user-space MPS; `1.35×` at `B=4` on high-fill PEX with or without MPS).
+
+## Phase 3C / 4 — GPU-Resident Compact Models & OpenVAF/NVPTX (v0.8–v1.0)
+- **GPU-Resident `BSIM4v5` + VRAM-Resident NR Loop**: Evaluate compact models directly on GPU and keep `d_x`, `d_b`, `d_Ax` on-GPU across NR iterations until GPU `NIconvTest` converges, targeting `1.35×–1.8×` additional 1-GPU `.tran` speedup on active-heavy, low-fill PEX (`lu_nnz < 1M`, e.g., SAR ADCs).
+- **OpenVAF/OSDI → NVPTX Analytical FP64 Models + Stateless `cuRAND Philox` Transient Noise**: Keep full analytical FP64 accuracy across arbitrary Verilog-A PDKs (`BSIM-CMG`, `PSP`, `HICUM`) while accelerating active device evaluation and `trannoise` ensembles on GPU.
