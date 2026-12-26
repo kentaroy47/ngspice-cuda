@@ -166,6 +166,13 @@ extern int cudss_t1_chord_res_infnorm_gpu(
     int check_conv,
     int n,
     const double *d_p_dx,
+    const short *d_w_row_slot,
+    const double *d_w_val,
+    const int *d_w_singular,
+    double bad_thresh,
+    int *d_res_bad_rows,
+    int *d_res_bad_cnt,
+    int max_bad_rows,
     double *d_v0,
     double *d_tol,
     double *d_block_res,
@@ -174,6 +181,48 @@ extern int cudss_t1_chord_res_infnorm_gpu(
     double *d_block_b2,
     int max_blocks,
     double *d_out_stats,
+    cudaStream_t stream);
+
+extern int cudss_t1_woodbury_clear_slots_gpu(
+    int n,
+    int r_old,
+    const int *d_bank_rows,
+    short *d_row_slot,
+    cudaStream_t stream);
+
+extern int cudss_t1_woodbury_prepare_mrhs_gpu(
+    int n,
+    int r_old,
+    int k_new,
+    int B,
+    const int *d_new_rows,
+    int *d_bank_rows,
+    short *d_row_slot,
+    const double *d_b_chord,
+    double *d_B_mrhs,
+    cudaStream_t stream);
+
+extern int cudss_t1_woodbury_apply_gpu(
+    int n,
+    int r,
+    const int *d_bank_rows,
+    const int *d_nl_csr_row,
+    const int *d_nl_csr_col,
+    const int *d_nl_csr_nlk,
+    const double *d_Ax_NL_fac,
+    const double *d_Ax_NL_cur,
+    const int *d_Ap,
+    const int *d_Ai,
+    const double *d_Ax_Clin,
+    double dag0_cur_minus_fac,
+    const double *d_Y,
+    const double *d_x1,
+    const double *d_x_prev,
+    double *d_M,
+    double *d_u,
+    double *d_w_val,
+    int *d_w_singular,
+    double *d_x_out,
     cudaStream_t stream);
 
 extern int cudss_t1_gmres_scale_and_unscale_gpu(
@@ -271,6 +320,8 @@ typedef struct sCudssKluCtx {
 
     double *reg_Ax;
     double *reg_Interm;
+    double *reg_rhs0;          /* pinned CKTrhs for zero-copy direct DMA */
+    double *reg_rhs1;          /* pinned CKTrhsOld for zero-copy direct DMA */
 
     /* Tier-1 (T1-1) GPU Linear-Template + Compact Nonlinear Delta buffers */
     int t1_gpu_ready;
@@ -439,6 +490,56 @@ typedef struct sCudssKluCtx {
     long long n_gmres_bypass_ok;
     long long n_gmres_exact_m0;
 
+    /* Tier L2-W: Cached Incremental Partial-Row Sherman-Morrison-Woodbury */
+    int l2w_en;
+    int l2w_ready;
+    int l2w_r_cap_alloc;       /* max allocated bank cols (<= 64) */
+    int l2w_b_max_alloc;       /* max allocated Multi-RHS batch width (<= 48) */
+    int l2w_rcap_user;         /* optional user override NGSPICE_CUDSS_WOODBURY_RCAP */
+    int l2w_kmax_user;         /* optional user override NGSPICE_CUDSS_WOODBURY_KMAX */
+    int l2w_r_bank;            /* current active bank size [0..l2w_r_cap_alloc] */
+    uint32_t l2w_bank_gen;     /* generation counter for O(1) host bank clear */
+    uint32_t l2w_iter_gen;     /* generation counter for O(1) host row dedup */
+    double l2w_cum_extra_eq;   /* 2-competitive ski-rental extra-solve cost accumulator */
+    int l2w_pending_mode;      /* 0=none, 1=cached_Y (k_new==0), 2=mrhs_grow (k_new>0) */
+    int l2w_pending_knew;
+    int l2w_pending_bucket;
+    int l2w_precomp_valid;
+    int l2w_precomp_knew;
+    int l2w_precomp_krun;
+    int *h_nl_row;             /* [nnz_nl] 0-based matrix row index per NL slot */
+    uint32_t *h_w_bank_gen;    /* [n] */
+    uint32_t *h_w_iter_gen;    /* [n] */
+    uint32_t *h_w_run_gen;     /* [n] */
+    int *h_w_new_rows;         /* [64] pinned host */
+    int *h_w_run_rows;         /* [64] host runner-up rows */
+    int *h_res_bad_rows;       /* [24] pinned host post-solve bad rows */
+    double *d_Y;               /* [(l2w_r_cap_alloc + l2w_b_max_alloc) * n] COL_MAJOR */
+    double *d_B_mrhs;          /* [l2w_b_max_alloc * n] COL_MAJOR */
+    double *d_w_x1;            /* [n] preserved x_1 = P^{-1} b_chord */
+    int *d_w_bank_rows;        /* [64] */
+    int *d_w_new_rows;         /* [64] */
+    short *d_w_row_slot;       /* [n] -1 if not in bank, else 0..r_bank-1 */
+    double *d_w_M;             /* [64 * 64] */
+    double *d_w_u;             /* [64] */
+    double *d_w_val;           /* [64] */
+    int *d_w_singular;         /* [1] */
+    int *d_res_bad_rows;       /* [24] */
+    int *d_res_bad_cnt;        /* [1] */
+    cudssMatrix_t matB_mrhs[8];
+    cudssMatrix_t matX_mrhs[8];
+    long long n_l2w_calls;
+    long long n_l2w_ok;
+    long long n_l2w_cached;
+    long long n_l2w_mrhs;
+    long long n_l2w_expand;
+    long long n_l2w_expand_ok;
+    long long n_l2w_fallback;
+    long long n_l2w_rows_added;
+    int l2w_max_bank;
+    int fac_alg_user;
+    int static_eps_user;
+
     int verbose;
     int profile_gpu;
     int ir_steps;
@@ -594,11 +695,63 @@ static void cudss_klu_free_mos_gather(CudssKluCtx *ctx)
     ctx->col_rhs_cnt = ctx->col_rhs_cap = 0;
 }
 
+static void cudss_klu_free_gmres_buffers(CudssKluCtx *ctx)
+{
+    if (!ctx) return;
+    if (ctx->d_gmres_V)        { cudaFree(ctx->d_gmres_V);        ctx->d_gmres_V = NULL; }
+    if (ctx->d_gmres_Z)        { cudaFree(ctx->d_gmres_Z);        ctx->d_gmres_Z = NULL; }
+    if (ctx->d_gmres_tol)      { cudaFree(ctx->d_gmres_tol);      ctx->d_gmres_tol = NULL; }
+    if (ctx->d_gmres_w)        { cudaFree(ctx->d_gmres_w);        ctx->d_gmres_w = NULL; }
+    if (ctx->d_gmres_dots_blk) { cudaFree(ctx->d_gmres_dots_blk); ctx->d_gmres_dots_blk = NULL; }
+    if (ctx->d_gmres_h1)       { cudaFree(ctx->d_gmres_h1);       ctx->d_gmres_h1 = NULL; }
+    if (ctx->d_gmres_h2)       { cudaFree(ctx->d_gmres_h2);       ctx->d_gmres_h2 = NULL; }
+    if (ctx->d_gmres_htot)     { cudaFree(ctx->d_gmres_htot);     ctx->d_gmres_htot = NULL; }
+    if (ctx->h_gmres_htot)     { cudaFreeHost(ctx->h_gmres_htot); ctx->h_gmres_htot = NULL; }
+    ctx->gmres_ready = 0;
+}
+
+static void cudss_klu_free_l2w_buffers(CudssKluCtx *ctx)
+{
+    if (!ctx) return;
+    for (int bi = 0; bi < 8; ++bi) {
+        if (ctx->matB_mrhs[bi]) { cudssMatrixDestroy(ctx->matB_mrhs[bi]); ctx->matB_mrhs[bi] = NULL; }
+        if (ctx->matX_mrhs[bi]) { cudssMatrixDestroy(ctx->matX_mrhs[bi]); ctx->matX_mrhs[bi] = NULL; }
+    }
+    if (ctx->d_Y)            { cudaFree(ctx->d_Y);            ctx->d_Y = NULL; }
+    if (ctx->d_B_mrhs)       { cudaFree(ctx->d_B_mrhs);       ctx->d_B_mrhs = NULL; }
+    if (ctx->d_w_x1)         { cudaFree(ctx->d_w_x1);         ctx->d_w_x1 = NULL; }
+    if (ctx->d_w_bank_rows)  { cudaFree(ctx->d_w_bank_rows);  ctx->d_w_bank_rows = NULL; }
+    if (ctx->d_w_new_rows)   { cudaFree(ctx->d_w_new_rows);   ctx->d_w_new_rows = NULL; }
+    if (ctx->d_w_row_slot)   { cudaFree(ctx->d_w_row_slot);   ctx->d_w_row_slot = NULL; }
+    if (ctx->d_w_M)          { cudaFree(ctx->d_w_M);          ctx->d_w_M = NULL; }
+    if (ctx->d_w_u)          { cudaFree(ctx->d_w_u);          ctx->d_w_u = NULL; }
+    if (ctx->d_w_val)        { cudaFree(ctx->d_w_val);        ctx->d_w_val = NULL; }
+    if (ctx->d_w_singular)   { cudaFree(ctx->d_w_singular);   ctx->d_w_singular = NULL; }
+    if (ctx->d_res_bad_rows) { cudaFree(ctx->d_res_bad_rows); ctx->d_res_bad_rows = NULL; }
+    if (ctx->d_res_bad_cnt)  { cudaFree(ctx->d_res_bad_cnt);  ctx->d_res_bad_cnt = NULL; }
+    if (ctx->h_w_new_rows)   { cudaFreeHost(ctx->h_w_new_rows);   ctx->h_w_new_rows = NULL; }
+    if (ctx->h_res_bad_rows) { cudaFreeHost(ctx->h_res_bad_rows); ctx->h_res_bad_rows = NULL; }
+    if (ctx->h_nl_row)       { free(ctx->h_nl_row);       ctx->h_nl_row = NULL; }
+    if (ctx->h_w_bank_gen)   { free(ctx->h_w_bank_gen);   ctx->h_w_bank_gen = NULL; }
+    if (ctx->h_w_iter_gen)   { free(ctx->h_w_iter_gen);   ctx->h_w_iter_gen = NULL; }
+    if (ctx->h_w_run_gen)    { free(ctx->h_w_run_gen);    ctx->h_w_run_gen = NULL; }
+    if (ctx->h_w_run_rows)   { free(ctx->h_w_run_rows);   ctx->h_w_run_rows = NULL; }
+    ctx->l2w_ready = 0;
+    ctx->l2w_r_bank = 0;
+    ctx->l2w_cum_extra_eq = 0.0;
+    ctx->l2w_pending_mode = 0;
+    ctx->l2w_pending_knew = 0;
+    ctx->l2w_pending_bucket = -1;
+    ctx->l2w_precomp_valid = 0;
+}
+
 static void cudss_klu_free_t1_buffers(CudssKluCtx *ctx)
 {
     if (!ctx) return;
     cudss_klu_free_gpucap_buffers(ctx);
     cudss_klu_free_mos_gather(ctx);
+    cudss_klu_free_gmres_buffers(ctx);
+    cudss_klu_free_l2w_buffers(ctx);
     if (ctx->d_Ax_Gconst) { cudaFree(ctx->d_Ax_Gconst); ctx->d_Ax_Gconst = NULL; }
     if (ctx->d_Ax_Clin)   { cudaFree(ctx->d_Ax_Clin);   ctx->d_Ax_Clin = NULL; }
     if (ctx->d_nl_idx)    { cudaFree(ctx->d_nl_idx);    ctx->d_nl_idx = NULL; }
@@ -627,17 +780,8 @@ static void cudss_klu_free_t1_buffers(CudssKluCtx *ctx)
     if (ctx->d_chord_bres)   { cudaFree(ctx->d_chord_bres); ctx->d_chord_bres = NULL; }
     if (ctx->d_chord_bdv)    { cudaFree(ctx->d_chord_bdv);  ctx->d_chord_bdv = NULL; }
     if (ctx->d_chord_bb2)    { cudaFree(ctx->d_chord_bb2);  ctx->d_chord_bb2 = NULL; }
-    if (ctx->d_gmres_V)      { cudaFree(ctx->d_gmres_V);    ctx->d_gmres_V = NULL; }
-    if (ctx->d_gmres_Z)      { cudaFree(ctx->d_gmres_Z);    ctx->d_gmres_Z = NULL; }
-    if (ctx->d_gmres_tol)    { cudaFree(ctx->d_gmres_tol);  ctx->d_gmres_tol = NULL; }
     if (ctx->d_gmres_rhs)    { cudaFree(ctx->d_gmres_rhs);  ctx->d_gmres_rhs = NULL; }
-    if (ctx->d_gmres_w)      { cudaFree(ctx->d_gmres_w);    ctx->d_gmres_w = NULL; }
-    if (ctx->d_gmres_dots_blk) { cudaFree(ctx->d_gmres_dots_blk); ctx->d_gmres_dots_blk = NULL; }
-    if (ctx->d_gmres_h1)     { cudaFree(ctx->d_gmres_h1);   ctx->d_gmres_h1 = NULL; }
-    if (ctx->d_gmres_h2)     { cudaFree(ctx->d_gmres_h2);   ctx->d_gmres_h2 = NULL; }
-    if (ctx->d_gmres_htot)   { cudaFree(ctx->d_gmres_htot); ctx->d_gmres_htot = NULL; }
-    if (ctx->h_gmres_htot)   { cudaFreeHost(ctx->h_gmres_htot); ctx->h_gmres_htot = NULL; }
-    if (ctx->d_is_volt)      { cudaFree(ctx->d_is_volt);     ctx->d_is_volt = NULL; }
+    if (ctx->d_is_volt)      { cudaFree(ctx->d_is_volt);    ctx->d_is_volt = NULL; }
     ctx->chord_j_precomp_valid = 0;
     ctx->chord_j_precomp_nbad = 0;
     ctx->d_x_prev_ready = 0;
@@ -715,6 +859,90 @@ static int cudss_gmres_m_max(const CudssKluCtx *ctx, int is_rescue)
     return m;
 }
 
+static const int k_l2w_buckets[8] = { 2, 4, 8, 12, 16, 24, 32, 48 };
+
+static int cudss_l2w_pick_bucket(const CudssKluCtx *ctx, int nrhs)
+{
+    if (!ctx || !ctx->l2w_ready || nrhs <= 1) return -1;
+    for (int b = 0; b < 8; ++b) {
+        if (k_l2w_buckets[b] > ctx->l2w_b_max_alloc) break;
+        if (k_l2w_buckets[b] >= nrhs && ctx->matB_mrhs[b] && ctx->matX_mrhs[b]) return b;
+    }
+    return -1;
+}
+
+static int cudss_l2w_r_cap(const CudssKluCtx *ctx)
+{
+    if (!ctx || !ctx->l2w_ready || ctx->l2w_en <= 0) return 0;
+    if (ctx->l2w_rcap_user > 0) {
+        int u = ctx->l2w_rcap_user;
+        return (u > ctx->l2w_r_cap_alloc) ? ctx->l2w_r_cap_alloc : u;
+    }
+    double r = cudss_gmres_est_ratio(ctx);
+    if (r < 2.2) return 0;
+    int cap = (r < 4.2) ? 32 : ((r < 8.5) ? 48 : 64);
+    if (cap > ctx->l2w_r_cap_alloc) cap = ctx->l2w_r_cap_alloc;
+    return cap;
+}
+
+static int cudss_l2w_k_new_max(const CudssKluCtx *ctx, int is_exact)
+{
+    if (!ctx || !ctx->l2w_ready || ctx->l2w_en <= 0) return 0;
+    if (ctx->l2w_kmax_user > 0) {
+        int u = ctx->l2w_kmax_user;
+        int lim = ctx->l2w_b_max_alloc - 1;
+        return (u > lim) ? lim : u;
+    }
+    double r = cudss_gmres_est_ratio(ctx);
+    int km = 0;
+    if (r < 2.2) return 0;
+    else if (r < 3.8) km = 7;
+    else if (r < 6.5) km = 15;
+    else if (r < 11.0) km = is_exact ? 23 : 15;
+    else km = 31;
+    if (km > ctx->l2w_b_max_alloc - 1) km = ctx->l2w_b_max_alloc - 1;
+    return km;
+}
+
+static double cudss_l2w_bucket_extra_eq(int B)
+{
+    if (B <= 1) return 0.08;
+    if (B <= 2) return 0.25;
+    if (B <= 4) return 0.40;
+    if (B <= 8) return 0.85;
+    if (B <= 12) return 1.35;
+    if (B <= 16) return 1.95;
+    if (B <= 24) return 2.70;
+    if (B <= 32) return 3.45;
+    return 4.80;
+}
+
+static void cudss_l2w_reset_bank(CudssKluCtx *ctx)
+{
+    if (!ctx || !ctx->l2w_ready) return;
+    if (ctx->l2w_r_bank > 0 && ctx->d_w_bank_rows && ctx->d_w_row_slot) {
+        cudss_t1_woodbury_clear_slots_gpu(ctx->n, ctx->l2w_r_bank, ctx->d_w_bank_rows, ctx->d_w_row_slot, g_cudss_stream);
+    }
+    ctx->l2w_r_bank = 0;
+    ctx->l2w_cum_extra_eq = 0.0;
+    ctx->l2w_bank_gen++;
+    if (ctx->l2w_bank_gen == 0) {
+        if (ctx->h_w_bank_gen) memset(ctx->h_w_bank_gen, 0, (size_t) ctx->n * sizeof(uint32_t));
+        ctx->l2w_bank_gen = 1;
+    }
+}
+
+static uint32_t cudss_l2w_next_iter_gen(CudssKluCtx *ctx)
+{
+    ctx->l2w_iter_gen++;
+    if (ctx->l2w_iter_gen == 0) {
+        if (ctx->h_w_iter_gen) memset(ctx->h_w_iter_gen, 0, (size_t) ctx->n * sizeof(uint32_t));
+        if (ctx->h_w_run_gen)  memset(ctx->h_w_run_gen,  0, (size_t) ctx->n * sizeof(uint32_t));
+        ctx->l2w_iter_gen = 1;
+    }
+    return ctx->l2w_iter_gen;
+}
+
 static void cudss_klu_destroy(KLUmatrix *km)
 {
     if (!km || !km->CUDSSctx)
@@ -753,6 +981,17 @@ static void cudss_klu_destroy(KLUmatrix *km)
                     ctx->n_gmres_rescue_ok, ctx->n_gmres_rescue,
                     ctx->n_gmres_bypass_ok, ctx->n_gmres_jtol_bypass,
                     ctx->n_gmres_exact_m0,
+                    cudss_gmres_est_ratio(ctx));
+        }
+        if (ctx->l2w_en > 0 && ctx->l2w_ready) {
+            fprintf(stderr,
+                    "[ngspice-cuDSS L2-W Woodbury] calls=%lld (cached=%lld, mrhs=%lld), ok=%lld (%.1f%%), "
+                    "expand=%lld/%lld, fallback=%lld | rows_added=%lld (max_bank=%d) | R_est=%.2fx\n",
+                    ctx->n_l2w_calls, ctx->n_l2w_cached, ctx->n_l2w_mrhs,
+                    ctx->n_l2w_ok,
+                    ctx->n_l2w_calls > 0 ? 100.0 * (double) ctx->n_l2w_ok / (double) ctx->n_l2w_calls : 0.0,
+                    ctx->n_l2w_expand_ok, ctx->n_l2w_expand,
+                    ctx->n_l2w_fallback, ctx->n_l2w_rows_added, ctx->l2w_max_bank,
                     cudss_gmres_est_ratio(ctx));
         }
     }
@@ -803,6 +1042,8 @@ static void cudss_klu_destroy(KLUmatrix *km)
 
     if (ctx->reg_Ax) cudaHostUnregister(ctx->reg_Ax);
     if (ctx->reg_Interm) cudaHostUnregister(ctx->reg_Interm);
+    if (ctx->reg_rhs0) cudaHostUnregister(ctx->reg_rhs0);
+    if (ctx->reg_rhs1) cudaHostUnregister(ctx->reg_rhs1);
 
     free(ctx);
     km->CUDSSctx = NULL;
@@ -850,7 +1091,12 @@ static int cudss_klu_analyze(KLUmatrix *km)
     ctx->gmres_en   = (ngspice_cudss_t1_enabled() && !ctx->check_res && ctx->ir_steps == 0)
                       ? cudss_env_int("NGSPICE_CUDSS_GMRES", 1)
                       : 0;
-    ctx->gmres_exact_mode  = (ctx->chord_mode == 0 && ctx->gmres_en > 0) ? 1 : 0;
+    ctx->l2w_en     = (ngspice_cudss_t1_enabled() && !ctx->check_res && ctx->ir_steps == 0)
+                      ? cudss_env_int("NGSPICE_CUDSS_WOODBURY", 1)
+                      : 0;
+    ctx->l2w_rcap_user     = cudss_env_int("NGSPICE_CUDSS_WOODBURY_RCAP", 0);
+    ctx->l2w_kmax_user     = cudss_env_int("NGSPICE_CUDSS_WOODBURY_KMAX", 0);
+    ctx->gmres_exact_mode  = (ctx->chord_mode == 0 && (ctx->gmres_en > 0 || ctx->l2w_en > 0)) ? 1 : 0;
     ctx->gmres_max_user    = cudss_env_int("NGSPICE_CUDSS_GMRES_MAX", 0);
     ctx->gmres_k_bad_user  = cudss_env_int("NGSPICE_CUDSS_GMRES_KBAD", -1);
     ctx->gmres_bypass_en   = cudss_env_int("NGSPICE_CUDSS_GMRES_BYPASS", -1);
@@ -865,7 +1111,8 @@ static int cudss_klu_analyze(KLUmatrix *km)
     ctx->chord_stall_res  = cudss_env_double("NGSPICE_CUDSS_CHORD_STALL_RES", 100.0);
     ctx->chord_rtol       = cudss_env_double("NGSPICE_CUDSS_CHORD_RTOL", 1.0);
     ctx->chord_ag0_tol    = cudss_env_double("NGSPICE_CUDSS_CHORD_AG0TOL", (preset >= 2) ? 0.80 : 0.50);
-    ctx->chord_max_streak = cudss_env_int("NGSPICE_CUDSS_CHORD_MAX", (preset >= 2) ? 16 : 12);
+    ctx->chord_max_streak = cudss_env_int("NGSPICE_CUDSS_CHORD_MAX",
+                                          (ctx->l2w_en > 0) ? ((preset >= 2) ? 28 : 24) : ((preset >= 2) ? 16 : 12));
     ctx->chord_max_iterno = cudss_env_int("NGSPICE_CUDSS_CHORD_MAXIT", 8);
     ctx->gather_omp_min   = cudss_env_int("NGSPICE_T1_GATHER_OMP_MIN", 32768);
     ctx->gpu_niconv_en    = cudss_env_int("NGSPICE_CUDSS_GPU_NICONV", 1);
@@ -913,14 +1160,15 @@ static int cudss_klu_analyze(KLUmatrix *km)
         cudssConfigSet(ctx->config, CUDSS_CONFIG_IR_N_STEPS, &ctx->ir_steps, sizeof(ctx->ir_steps));
     }
     int piv_type_env = cudss_env_int("NGSPICE_CUDSS_PIVOT_TYPE", -1);
-    ctx->pivot_type = (piv_type_env >= 0) ? piv_type_env : ((preset >= 2) ? 1 : 0);
+    ctx->pivot_type = (piv_type_env >= 0) ? piv_type_env : ((preset >= 1) ? 1 : 0);
     if (ctx->pivot_type > 0 || piv_type_env >= 0) {
         cudssPivotType_t pt = (cudssPivotType_t) ctx->pivot_type;
         cudssConfigSet(ctx->config, CUDSS_CONFIG_PIVOT_TYPE, &pt, sizeof(pt));
     }
     /* When PIVOT_NONE (1) is active, default STATIC_EPS=0 so near-zero unpivoted diagonals
      * trigger our automatic CUDSS_PIVOT_AUTO recovery latch instead of silent 1e-15 clamping. */
-    if (cudss_env_int("NGSPICE_CUDSS_STATIC_EPS", (ctx->pivot_type == 1) ? 0 : 1)) {
+    ctx->static_eps_user = cudss_env_int("NGSPICE_CUDSS_STATIC_EPS", -1);
+    if ((ctx->static_eps_user >= 0) ? ctx->static_eps_user : ((ctx->pivot_type == 1) ? 0 : 1)) {
         cudssPivotEpsilonAlg_t ealg = CUDSS_PIVOT_EPSILON_ALG_STATIC;
         double eps = 1e-15;
         cudssConfigSet(ctx->config, CUDSS_CONFIG_PIVOT_EPSILON_ALG, &ealg, sizeof(ealg));
@@ -961,9 +1209,23 @@ static int cudss_klu_analyze(KLUmatrix *km)
         cudssConfigSet(ctx->config, CUDSS_CONFIG_HOST_NTHREADS, &host_nt, sizeof(host_nt));
     }
     int fac_alg_env = cudss_env_int("NGSPICE_CUDSS_FAC_ALG", -1);
-    if (fac_alg_env >= 0) {
-        cudssFactorizationAlg_t falg = (cudssFactorizationAlg_t) fac_alg_env;
+    ctx->fac_alg_user = fac_alg_env;
+    /* MULTIBLOCK cuts refactor time by ~3-13% on medium/high-fill PEX (nz >= 180k) with PIVOT_NONE,
+     * while smaller sparse matrices (nz < 180k) stay faster on cuDSS DEFAULT factorization. */
+    int fac_alg_sel = (fac_alg_env >= 0) ? fac_alg_env
+                                         : ((ctx->pivot_type == 1 && ctx->nz >= 180000) ? (int) CUDSS_FACTORIZATION_ALG_MULTIBLOCK : -1);
+    if (fac_alg_sel >= 0) {
+        cudssFactorizationAlg_t falg = (cudssFactorizationAlg_t) fac_alg_sel;
         cudssConfigSet(ctx->config, CUDSS_CONFIG_FACTORIZATION_ALG, &falg, sizeof(falg));
+    }
+    int sol_alg_env = cudss_env_int("NGSPICE_CUDSS_SOLVE_ALG", -1);
+    if (sol_alg_env >= 0) {
+        cudssSolveAlg_t salg = (cudssSolveAlg_t) sol_alg_env;
+        cudssConfigSet(ctx->config, CUDSS_CONFIG_SOLVE_ALG, &salg, sizeof(salg));
+    }
+    int nd_ubf = cudss_env_int("NGSPICE_CUDSS_ND_UBFACTOR", -1);
+    if (nd_ubf > 0) {
+        cudssConfigSet(ctx->config, CUDSS_CONFIG_ND_UBFACTOR, &nd_ubf, sizeof(nd_ubf));
     }
     int dc_env = cudss_env_int("NGSPICE_CUDSS_DOWNCAST", 0);
     if (dc_env > 0) {
@@ -982,7 +1244,7 @@ static int cudss_klu_analyze(KLUmatrix *km)
         cudaEventCreate(&ctx->ev_t4);
         cudaEventCreate(&ctx->ev_t5);
     }
-    if (ctx->gmres_en > 0) {
+    if (ctx->gmres_en > 0 || ctx->l2w_en > 0) {
         cudaEventCreate(&ctx->ev_cal0);
         cudaEventCreate(&ctx->ev_cal1);
     }
@@ -999,8 +1261,8 @@ static int cudss_klu_analyze(KLUmatrix *km)
         cudaMalloc((void **) &ctx->d_x,  (size_t) ctx->n * sizeof(double)) != cudaSuccess ||
         cudaMalloc((void **) &ctx->d_x_prev, (size_t) ctx->n * sizeof(double)) != cudaSuccess ||
         cudaMalloc((void **) &ctx->d_niconv_bnc, (size_t) nc_blocks * sizeof(double)) != cudaSuccess ||
-        cudaMalloc((void **) &ctx->d_chord_stats, 4 * sizeof(double)) != cudaSuccess ||
-        cudaMallocHost((void **) &ctx->h_chord_stats, 4 * sizeof(double)) != cudaSuccess) {
+        cudaMalloc((void **) &ctx->d_chord_stats, 5 * sizeof(double)) != cudaSuccess ||
+        cudaMallocHost((void **) &ctx->h_chord_stats, 5 * sizeof(double)) != cudaSuccess) {
         km->CUDSSctx = ctx;
         cudss_klu_destroy(km);
         return -1;
@@ -1049,13 +1311,13 @@ static int cudss_klu_analyze(KLUmatrix *km)
     if (verbose) {
         fprintf(stderr,
                 "[ngspice-cuDSS] Active (zero-copy CSC->CSR(A^T)+TRANSPOSE, preset=%s): "
-                "N=%d, nnz(A)=%d, nnz(L+U)=%lld (fill=%.2fx), alg=%d, IR=%d, pinned=(%d,%d), T1_async=%d, chord=%d, gmres=%d, piv=%d\n",
+                "N=%d, nnz(A)=%d, nnz(L+U)=%lld (fill=%.2fx), alg=%d, IR=%d, pinned=(%d,%d), T1_async=%d, chord=%d, gmres=%d, woodbury=%d, piv=%d\n",
                 ngspice_cudss_preset_name(preset),
                 ctx->n, ctx->nz, (long long) ctx->lu_nnz,
                 (double) ctx->lu_nnz / (double) ctx->nz,
                 (int) ctx->reord_alg, ctx->ir_steps,
                 ctx->reg_Ax != NULL, ctx->reg_Interm != NULL, ctx->t1_async_fused,
-                ctx->chord_mode, ctx->gmres_en, ctx->pivot_type);
+                ctx->chord_mode, ctx->gmres_en, ctx->l2w_en, ctx->pivot_type);
     }
     return 0;
 }
@@ -1151,8 +1413,8 @@ static int cudss_klu_t1_setup_templates_impl(KLUmatrix *km, const double *gconst
 
     ctx->t1_gpu_ready = 1;
 
-    /* Tier L2-A/B/K: Build deterministic row-sorted CSR + diagonal dominance + GMRES tables */
-    if ((ctx->chord_mode > 0 || ctx->gmres_en > 0) && nnz_nl > 0) {
+    /* Tier L2-A/B/K/W: Build deterministic row-sorted CSR + diagonal dominance + GMRES + Woodbury tables */
+    if ((ctx->chord_mode > 0 || ctx->gmres_en > 0 || ctx->l2w_en > 0) && nnz_nl > 0) {
         const int n = ctx->n;
         const int *Ap = km->KLUmatrixAp;
         const int *Ai = km->KLUmatrixAi;
@@ -1273,18 +1535,81 @@ static int cudss_klu_t1_setup_templates_impl(KLUmatrix *km, const double *gconst
                         cudaMalloc((void **) &ctx->d_gmres_htot,     8 * sizeof(double)) == cudaSuccess &&
                         cudaMallocHost((void **) &ctx->h_gmres_htot, 8 * sizeof(double)) == cudaSuccess) {
                         ctx->gmres_ready = 1;
+                    } else {
+                        (void) cudaGetLastError();
+                        cudss_klu_free_gmres_buffers(ctx);
+                    }
+                }
+                if (ctx->l2w_en > 0 && n <= 500000) {
+                    int r_cap_a = (n > 250000) ? 32 : 64;
+                    int b_max_a = (n > 250000) ? 32 : 48;
+                    ctx->l2w_r_cap_alloc = r_cap_a;
+                    ctx->l2w_b_max_alloc = b_max_a;
+                    size_t y_cols = (size_t) (r_cap_a + b_max_a);
+                    if ((ctx->h_nl_row     = (int *)      malloc((size_t) nnz_nl * sizeof(int))) != NULL &&
+                        (ctx->h_w_bank_gen = (uint32_t *) calloc((size_t) n, sizeof(uint32_t))) != NULL &&
+                        (ctx->h_w_iter_gen = (uint32_t *) calloc((size_t) n, sizeof(uint32_t))) != NULL &&
+                        (ctx->h_w_run_gen  = (uint32_t *) calloc((size_t) n, sizeof(uint32_t))) != NULL &&
+                        (ctx->h_w_run_rows = (int *)      malloc(64 * sizeof(int))) != NULL &&
+                        cudaMallocHost((void **) &ctx->h_w_new_rows,   64 * sizeof(int)) == cudaSuccess &&
+                        cudaMallocHost((void **) &ctx->h_res_bad_rows, 24 * sizeof(int)) == cudaSuccess &&
+                        cudaMalloc((void **) &ctx->d_Y,            y_cols * (size_t) n * sizeof(double)) == cudaSuccess &&
+                        cudaMalloc((void **) &ctx->d_B_mrhs,       (size_t) b_max_a * (size_t) n * sizeof(double)) == cudaSuccess &&
+                        cudaMalloc((void **) &ctx->d_w_x1,         (size_t) n * sizeof(double)) == cudaSuccess &&
+                        cudaMalloc((void **) &ctx->d_w_bank_rows,  64 * sizeof(int)) == cudaSuccess &&
+                        cudaMalloc((void **) &ctx->d_w_new_rows,   64 * sizeof(int)) == cudaSuccess &&
+                        cudaMalloc((void **) &ctx->d_w_row_slot,   (size_t) n * sizeof(short)) == cudaSuccess &&
+                        cudaMalloc((void **) &ctx->d_w_M,          64 * 64 * sizeof(double)) == cudaSuccess &&
+                        cudaMalloc((void **) &ctx->d_w_u,          64 * sizeof(double)) == cudaSuccess &&
+                        cudaMalloc((void **) &ctx->d_w_val,        64 * sizeof(double)) == cudaSuccess &&
+                        cudaMalloc((void **) &ctx->d_w_singular,   sizeof(int)) == cudaSuccess &&
+                        cudaMalloc((void **) &ctx->d_res_bad_rows, 24 * sizeof(int)) == cudaSuccess &&
+                        cudaMalloc((void **) &ctx->d_res_bad_cnt,  sizeof(int)) == cudaSuccess) {
+                        memcpy(ctx->h_nl_row, nl_row, (size_t) nnz_nl * sizeof(int));
+                        /* 0xFF bytes give -1 on every element of d_w_bank_rows and d_w_row_slot! */
+                        cudaMemsetAsync(ctx->d_w_bank_rows, 0xFF, 64 * sizeof(int), g_cudss_stream);
+                        cudaMemsetAsync(ctx->d_w_row_slot,  0xFF, (size_t) n * sizeof(short), g_cudss_stream);
+                        cudaMemsetAsync(ctx->d_res_bad_cnt, 0, sizeof(int), g_cudss_stream);
+                        cudaMemsetAsync(ctx->d_w_singular,  0, sizeof(int), g_cudss_stream);
+                        int desc_ok = 1;
+                        for (int bi = 0; bi < 8; ++bi) {
+                            int B = k_l2w_buckets[bi];
+                            if (B > b_max_a) break;
+                            if (cudssMatrixCreateDn(&ctx->matB_mrhs[bi], n, B, n, ctx->d_B_mrhs,
+                                                    CUDA_R_64F, CUDSS_LAYOUT_COL_MAJOR) != CUDSS_STATUS_SUCCESS ||
+                                cudssMatrixCreateDn(&ctx->matX_mrhs[bi], n, B, n, ctx->d_Y,
+                                                    CUDA_R_64F, CUDSS_LAYOUT_COL_MAJOR) != CUDSS_STATUS_SUCCESS) {
+                                desc_ok = 0;
+                                break;
+                            }
+                        }
+                        cudaStreamSynchronize(g_cudss_stream);
+                        if (desc_ok) {
+                            ctx->l2w_bank_gen = 1;
+                            ctx->l2w_iter_gen = 1;
+                            ctx->l2w_r_bank   = 0;
+                            ctx->l2w_cum_extra_eq = 0.0;
+                            ctx->l2w_ready    = 1;
+                        }
+                    }
+                    if (!ctx->l2w_ready) {
+                        (void) cudaGetLastError();
+                        cudss_klu_free_l2w_buffers(ctx);
                     }
                 }
                 if (ctx->verbose) {
                     fprintf(stderr,
-                            "[ngspice-cuDSS L2-A/K] Chord=%d, GMRES=%d (exact=%d, rtol=%.1e, stall=%.2f) | "
-                            "jtol=%.2f, vtol=%.1e, jfloor=%.1e, ag0_tol=%.2f, max_streak=%d (GPU KCL-res gated)\n",
-                            ctx->chord_mode, ctx->gmres_ready, ctx->gmres_exact_mode,
+                            "[ngspice-cuDSS L2-A/K/W] Chord=%d, GMRES=%d, Woodbury=%d (cap=%d, Bmax=%d) (exact=%d, rtol=%.1e) | "
+                            "jtol=%.2f, vtol=%.1e, jfloor=%.1e, ag0_tol=%.2f, max_streak=%d\n",
+                            ctx->chord_mode, ctx->gmres_ready, ctx->l2w_ready,
+                            ctx->l2w_r_cap_alloc, ctx->l2w_b_max_alloc,
+                            ctx->gmres_exact_mode,
                             ctx->gmres_exact_mode ? ctx->gmres_exact_rtol : ctx->chord_rtol,
-                            ctx->gmres_stall_ratio,
                             ctx->chord_jtol, ctx->chord_vtol,
                             ctx->chord_jfloor, ctx->chord_ag0_tol, ctx->chord_max_streak);
                 }
+            } else {
+                (void) cudaGetLastError();
             }
         }
         free(row_cnt); free(nl_row); free(nl_col); free(csr_col); free(csr_nlk); free(row_cur);
@@ -1842,8 +2167,16 @@ typedef struct {
     const double *v_ref;
     double abs_ag0;
     double cur_vtol;
+    double l2w_vtol_pri;
+    double l2w_vtol_run;
     int check_chord;
+    int l2w_active;
+    int l2w_exact;
+    uint32_t l2w_bank_gen;
+    uint32_t l2w_iter_gen;
     int jbad;
+    int l2w_knew;
+    int l2w_krun;
 } CudssMosGatherWork;
 
 static void cudss_klu_t1_mos_gather_omp_work_impl(void *vwork)
@@ -1879,7 +2212,21 @@ static void cudss_klu_t1_mos_gather_omp_work_impl(void *vwork)
         const double vtol   = w->cur_vtol;
         const double abs_ag0 = w->abs_ag0;
         const int use_vtol  = (vtol > 0.0 && v_cur != NULL && v_ref != NULL && h_col_old != NULL);
+        const int l2w_act   = w->l2w_active;
+        const double vtol_pri = w->l2w_vtol_pri;
+        const double vtol_run = w->l2w_vtol_run;
+        const uint32_t b_gen  = w->l2w_bank_gen;
+        const uint32_t i_gen  = w->l2w_iter_gen;
+        const int * __restrict__ h_nl_row      = l2w_act ? ctx->h_nl_row     : NULL;
+        const uint32_t * __restrict__ h_bgen   = l2w_act ? ctx->h_w_bank_gen : NULL;
+        uint32_t * __restrict__ h_igen         = l2w_act ? ctx->h_w_iter_gen : NULL;
+        uint32_t * __restrict__ h_rgen         = l2w_act ? ctx->h_w_run_gen  : NULL;
+        int * __restrict__ h_new_rows          = l2w_act ? ctx->h_w_new_rows : NULL;
+        int * __restrict__ h_run_rows          = l2w_act ? ctx->h_w_run_rows : NULL;
         const int max_track = (ctx->gmres_en > 0 && ctx->gmres_ready) ? (cudss_gmres_k_bad_limit(ctx) + 1) : 1;
+        const int l2w_kstop = l2w_act ? (cudss_l2w_k_new_max(ctx, w->l2w_exact) + 1) : 0;
+        const double l2w_jrel = w->l2w_exact ? 0.02 : 0.15;
+        const double l2w_jflr = w->l2w_exact ? 1.0e-8 : 1.0e-6;
         int local_bad = 0;
 
 #ifdef USE_OMP
@@ -1893,20 +2240,38 @@ static void cudss_klu_t1_mos_gather_omp_work_impl(void *vwork)
                 acc += *(m_src[p]);
             }
             h_nl[k] = acc;
-            if (local_bad < max_track) {
+            int need_j = (local_bad < max_track);
+            int need_w = (l2w_act && __atomic_load_n(&w->l2w_knew, __ATOMIC_RELAXED) < l2w_kstop);
+            if (need_j || need_w) {
                 double f = h_fac[k];
                 double d = fabs(acc - f);
-                double tol = jtol * (fabs(f) + jfloor);
-                if (dtol > 0.0) {
-                    tol += dtol * (h_gdiag[k] + abs_ag0 * h_cdiag[k]);
-                }
-                if (d > tol) {
-                    if (!use_vtol) {
-                        local_bad++;
-                    } else {
-                        int co = h_col_old[k];
-                        double dv = fabs(v_cur[co] - v_ref[co]);
-                        if (d * dv > vtol) local_bad++;
+                if (d > 0.0) {
+                    double dv_col = use_vtol ? fabs(v_cur[h_col_old[k]] - v_ref[h_col_old[k]]) : 1.0;
+                    double ddv = use_vtol ? (d * dv_col) : 1.0e30;
+                    if (need_j) {
+                        double tol = jtol * (fabs(f) + jfloor);
+                        if (dtol > 0.0) {
+                            tol += dtol * (h_gdiag[k] + abs_ag0 * h_cdiag[k]);
+                        }
+                        if (d > tol && (!use_vtol || ddv > vtol)) {
+                            local_bad++;
+                        }
+                    }
+                    if (need_w && d > l2w_jrel * fabs(f) + l2w_jflr) {
+                        int row = h_nl_row[k];
+                        if (h_bgen[row] != b_gen) {
+                            if (!use_vtol || ddv > vtol_pri) {
+                                if (__atomic_exchange_n(&h_igen[row], i_gen, __ATOMIC_RELAXED) != i_gen) {
+                                    int pos = __atomic_fetch_add(&w->l2w_knew, 1, __ATOMIC_RELAXED);
+                                    if (pos < 64) h_new_rows[pos] = row;
+                                }
+                            } else if (ddv > vtol_run && __atomic_load_n(&w->l2w_krun, __ATOMIC_RELAXED) < 32) {
+                                if (__atomic_exchange_n(&h_rgen[row], i_gen, __ATOMIC_RELAXED) != i_gen) {
+                                    int pos = __atomic_fetch_add(&w->l2w_krun, 1, __ATOMIC_RELAXED);
+                                    if (pos < 64) h_run_rows[pos] = row;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1978,9 +2343,23 @@ static void cudss_klu_t1_mos_gather_fill_work(
         w->v_ref = ctx->h_v_fac;
         w->cur_vtol = ctx->chord_vtol1;
     }
-    w->check_chord = ((ctx->chord_mode > 0 || ctx->gmres_en > 0) && ctx->chord_ready && ctx->chord_fac_valid &&
+    w->check_chord = ((ctx->chord_mode > 0 || ctx->gmres_en > 0 || ctx->l2w_en > 0) &&
+                      ctx->chord_ready && ctx->chord_fac_valid &&
                       !ctx->chord_force_refac && ctx->chord_streak < ctx->chord_max_streak);
+    double ag_ref = fabs(ctx->chord_ag0_fac);
+    if (ag_ref < 1.0) ag_ref = 1.0;
+    int ag0_same = (fabs(ag0 - ctx->chord_ag0_fac) <= 1.0e-7 * ag_ref);
+    int eff_exact = (ctx->gmres_exact_mode || (is_pred && !km->CUDSS_gear_pred_active)) ? 1 : 0;
+    double vsc = eff_exact ? 0.02 : 0.35;
+    w->l2w_active = (w->check_chord && ag0_same && ctx->l2w_en > 0 && ctx->l2w_ready && ctx->h_nl_row != NULL);
+    w->l2w_exact  = eff_exact;
+    w->l2w_vtol_pri = vsc * w->cur_vtol;
+    w->l2w_vtol_run = 0.25 * vsc * w->cur_vtol;
+    w->l2w_bank_gen = ctx->l2w_bank_gen;
+    w->l2w_iter_gen = w->l2w_active ? cudss_l2w_next_iter_gen(ctx) : 0;
     w->jbad = 0;
+    w->l2w_knew = 0;
+    w->l2w_krun = 0;
 }
 
 static void cudss_klu_t1_mos_gather_execute_impl(KLUmatrix *km, double *ckt_rhs, const double *v_cur, double ag0, int is_pred)
@@ -2006,6 +2385,9 @@ static void cudss_klu_t1_mos_gather_execute_impl(KLUmatrix *km, double *ckt_rhs,
     ctx->t1_h_ax_nl_ready = 1;
     ctx->chord_j_precomp_valid = w.check_chord;
     ctx->chord_j_precomp_nbad  = w.jbad;
+    ctx->l2w_precomp_valid     = w.l2w_active;
+    ctx->l2w_precomp_knew      = w.l2w_knew;
+    ctx->l2w_precomp_krun      = w.l2w_krun;
     if ((ctx->chord_vtol > 0.0 || ctx->chord_vtol1 > 0.0) &&
         ctx->h_nl_act_cols && ctx->h_v_next_iter && w.v_cur) {
         double *tmp_v = ctx->h_v_prev_iter;
@@ -2034,6 +2416,9 @@ static void cudss_klu_t1_mos_gather_finish_impl(void *storage_buf)
     ctx->t1_h_ax_nl_ready = 1;
     ctx->chord_j_precomp_valid = w->check_chord;
     ctx->chord_j_precomp_nbad  = w->jbad;
+    ctx->l2w_precomp_valid     = w->l2w_active;
+    ctx->l2w_precomp_knew      = w->l2w_knew;
+    ctx->l2w_precomp_krun      = w->l2w_krun;
     if ((ctx->chord_vtol > 0.0 || ctx->chord_vtol1 > 0.0) &&
         ctx->h_nl_act_cols && ctx->h_v_next_iter && w->v_cur) {
         double *tmp_v = ctx->h_v_prev_iter;
@@ -2095,15 +2480,58 @@ static void cudss_klu_t1_set_volt_mask_impl(KLUmatrix *km, const unsigned char *
     free(h_mask);
 }
 
+static void cudss_klu_t1_register_rhs_impl(KLUmatrix *km, double *rhs0, double *rhs1, int len)
+{
+    if (!km || !km->CUDSSctx) return;
+    CudssKluCtx *ctx = (CudssKluCtx *) km->CUDSSctx;
+    if (!rhs0 || !rhs1 || len <= 1) {
+        if (ctx->reg_rhs0 || ctx->reg_rhs1) {
+            if (g_cudss_stream) cudaStreamSynchronize(g_cudss_stream);
+            if (ctx->reg_rhs0) { cudaHostUnregister(ctx->reg_rhs0); ctx->reg_rhs0 = NULL; }
+            if (ctx->reg_rhs1) { cudaHostUnregister(ctx->reg_rhs1); ctx->reg_rhs1 = NULL; }
+        }
+        return;
+    }
+    if (len < ctx->n + 1) return;
+    if ((ctx->reg_rhs0 == rhs0 && ctx->reg_rhs1 == rhs1) ||
+        (ctx->reg_rhs0 == rhs1 && ctx->reg_rhs1 == rhs0)) return;
+    if (ctx->reg_rhs0 || ctx->reg_rhs1) {
+        if (g_cudss_stream) cudaStreamSynchronize(g_cudss_stream);
+        if (ctx->reg_rhs0) { cudaHostUnregister(ctx->reg_rhs0); ctx->reg_rhs0 = NULL; }
+        if (ctx->reg_rhs1) { cudaHostUnregister(ctx->reg_rhs1); ctx->reg_rhs1 = NULL; }
+    }
+    size_t bytes = (size_t) len * sizeof(double);
+    if (cudaHostRegister(rhs0, bytes, cudaHostRegisterDefault) == cudaSuccess)
+        ctx->reg_rhs0 = rhs0;
+    else
+        (void) cudaGetLastError();
+    if (rhs1 != rhs0) {
+        if (cudaHostRegister(rhs1, bytes, cudaHostRegisterDefault) == cudaSuccess)
+            ctx->reg_rhs1 = rhs1;
+        else
+            (void) cudaGetLastError();
+    }
+}
+
+static int cudss_klu_rhs_is_pinned(const KLUmatrix *km, const double *rhs)
+{
+    if (!km || !km->CUDSSctx || !rhs) return 0;
+    const CudssKluCtx *ctx = (const CudssKluCtx *) km->CUDSSctx;
+    return (ctx->reg_rhs0 != NULL && (rhs == ctx->reg_rhs0 || rhs == ctx->reg_rhs1)) ? 1 : 0;
+}
+
 static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, double piv_rel, double gmin_gpu)
 {
     CudssKluCtx *ctx = (CudssKluCtx *) km->CUDSSctx;
     (void) piv_tol;
     (void) piv_rel;
 
-    /* Step 1: Populate d_Ax on GPU (or skip cuDSS refactor via Tier L2-A/K Chord+GMRES!) */
+    /* Step 1: Populate d_Ax on GPU (or skip cuDSS refactor via Tier L2-A/K/W Chord+Woodbury+GMRES!) */
     ctx->pending_chord_solve = 0;
     ctx->pending_gmres_reason = 0;
+    ctx->l2w_pending_mode = 0;
+    ctx->l2w_pending_knew = 0;
+    ctx->l2w_pending_bucket = -1;
     ctx->cal_pending_type = 0;
     if (km->CUDSS_chord_iterno <= 1) {
         ctx->chord_prev_dv = 1.0e30;
@@ -2127,18 +2555,23 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
         }
         ctx->t1_h_ax_nl_ready = 0;
 
-        /* Tier L2-A/B/K: Decide whether to reuse L_fac U_fac (Chord or Row-Weighted Right-GMRES) */
-        const int reuse_lu_en = (ctx->chord_mode > 0 || (ctx->gmres_en > 0 && ctx->gmres_ready));
+        /* Tier L2-A/B/K/W: Decide whether to reuse L_fac U_fac (Chord, Cached Woodbury, or Right-GMRES) */
+        const int reuse_lu_en = (ctx->chord_mode > 0 || (ctx->gmres_en > 0 && ctx->gmres_ready) ||
+                                 (ctx->l2w_en > 0 && ctx->l2w_ready));
         int j_precomp = ctx->chord_j_precomp_valid;
         int j_precomp_nbad = ctx->chord_j_precomp_nbad;
+        int l2w_precomp = ctx->l2w_precomp_valid;
+        int l2w_knew = ctx->l2w_precomp_knew;
+        int l2w_krun = ctx->l2w_precomp_krun;
         ctx->chord_j_precomp_valid = 0;
-        int try_reason = 0; /* 1=chord(+rescue), 2=jtol_bypass, 3=exact_newton_krylov */
+        ctx->l2w_precomp_valid = 0;
+        int try_reason = 0; /* 1=chord(+rescue), 2=jtol_bypass/woodbury, 3=exact_newton */
         int allow_ok = 0;
         if (km->CUDSS_chord_allow > 0) {
             if (ctx->chord_mode > 0 && km->CUDSS_chord_allow <= ctx->chord_mode) {
                 allow_ok = 1;
-            } else if (ctx->gmres_en > 0 && ctx->gmres_ready) {
-                /* Mode 3 (noncon or unpredicted PRED) & conservative: Exact-Newton Krylov only */
+            } else if ((ctx->gmres_en > 0 && ctx->gmres_ready) || (ctx->l2w_en > 0 && ctx->l2w_ready)) {
+                /* Mode 3 (noncon or unpredicted PRED) & conservative: Exact-Newton Woodbury/Krylov only */
                 allow_ok = 2;
             }
         }
@@ -2162,6 +2595,8 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
                 } else {
                     const int k_bad_lim = (ctx->gmres_en > 0 && ctx->gmres_ready) ? cudss_gmres_k_bad_limit(ctx) : 0;
                     const double R_cur  = cudss_gmres_est_ratio(ctx);
+                    const int is_exact  = (allow_ok == 2 || ctx->gmres_exact_mode) ? 1 : 0;
+                    const int ag0_same  = (fabs(ag0_cur - ctx->chord_ag0_fac) <= 1.0e-7 * ag0_ref);
                     int n_jbad = 0;
                     if (j_precomp) {
                         n_jbad = j_precomp_nbad;
@@ -2182,29 +2617,110 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
                         const double abs_ag0 = fabs(ag0_cur);
                         const int use_vtol  = (vtol > 0.0 && v_cur != NULL && v_ref != NULL && h_col_old != NULL);
                         const int max_track = k_bad_lim + 1;
+                        const int l2w_act   = (ag0_same && ctx->l2w_en > 0 && ctx->l2w_ready && ctx->h_nl_row != NULL);
+                        const int l2w_kstop = l2w_act ? (cudss_l2w_k_new_max(ctx, is_exact) + 1) : 0;
+                        const double l2w_jrel = is_exact ? 0.02 : 0.15;
+                        const double l2w_jflr = is_exact ? 1.0e-8 : 1.0e-6;
+                        const double vsc      = is_exact ? 0.02 : 0.35;
+                        const double vtol_pri = vsc * vtol;
+                        const double vtol_run = 0.25 * vsc * vtol;
+                        const uint32_t b_gen  = ctx->l2w_bank_gen;
+                        const uint32_t i_gen  = l2w_act ? cudss_l2w_next_iter_gen(ctx) : 0;
+                        l2w_precomp = l2w_act;
+                        l2w_knew = 0;
+                        l2w_krun = 0;
 #ifdef USE_OMP
 #pragma omp parallel for if(nnz_nl >= 16384) schedule(static) reduction(+:n_jbad)
 #endif
                         for (int k = 0; k < nnz_nl; ++k) {
-                            if (n_jbad >= max_track) continue;
+                            int need_j = (n_jbad < max_track);
+                            int need_w = (l2w_act && __atomic_load_n(&l2w_knew, __ATOMIC_RELAXED) < l2w_kstop);
+                            if (!need_j && !need_w) continue;
                             double f = h_fac[k];
                             double d = fabs(h_nl[k] - f);
-                            double tol = jtol * (fabs(f) + jfloor);
-                            if (dtol > 0.0) tol += dtol * (h_gdiag[k] + abs_ag0 * h_cdiag[k]);
-                            if (d > tol) {
-                                if (!use_vtol || d * fabs(v_cur[h_col_old[k]] - v_ref[h_col_old[k]]) > vtol)
-                                    n_jbad++;
+                            if (d > 0.0) {
+                                double ddv = use_vtol ? (d * fabs(v_cur[h_col_old[k]] - v_ref[h_col_old[k]])) : 1.0e30;
+                                if (need_j) {
+                                    double tol = jtol * (fabs(f) + jfloor);
+                                    if (dtol > 0.0) tol += dtol * (h_gdiag[k] + abs_ag0 * h_cdiag[k]);
+                                    if (d > tol && (!use_vtol || ddv > vtol)) n_jbad++;
+                                }
+                                if (need_w && d > l2w_jrel * fabs(f) + l2w_jflr) {
+                                    int row = ctx->h_nl_row[k];
+                                    if (ctx->h_w_bank_gen[row] != b_gen) {
+                                        if (!use_vtol || ddv > vtol_pri) {
+                                            if (__atomic_exchange_n(&ctx->h_w_iter_gen[row], i_gen, __ATOMIC_RELAXED) != i_gen) {
+                                                int pos = __atomic_fetch_add(&l2w_knew, 1, __ATOMIC_RELAXED);
+                                                if (pos < 64) ctx->h_w_new_rows[pos] = row;
+                                            }
+                                        } else if (ddv > vtol_run && __atomic_load_n(&l2w_krun, __ATOMIC_RELAXED) < 32) {
+                                            if (__atomic_exchange_n(&ctx->h_w_run_gen[row], i_gen, __ATOMIC_RELAXED) != i_gen) {
+                                                int pos = __atomic_fetch_add(&l2w_krun, 1, __ATOMIC_RELAXED);
+                                                if (pos < 64) ctx->h_w_run_rows[pos] = row;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                    const int ski_ok = ((double) ctx->gmres_cum_extra < 0.85 * R_cur);
+                    const int ski_ok    = ((double) ctx->gmres_cum_extra < 0.85 * R_cur);
+                    const double l2w_ski_lim = 1.5 * R_cur;
+                    const int r_cap     = ag0_same ? cudss_l2w_r_cap(ctx) : 0;
+                    const int k_new_max = ag0_same ? cudss_l2w_k_new_max(ctx, is_exact) : 0;
                     if (n_jbad == 0) {
-                        try_reason = (allow_ok == 2 || ctx->gmres_exact_mode) ? 3 : 1;
-                    } else if (ctx->gmres_en > 0 && ctx->gmres_ready &&
-                               k_bad_lim > 0 && n_jbad <= k_bad_lim && ski_ok) {
-                        try_reason = (allow_ok == 2 || ctx->gmres_exact_mode) ? 3 : 2;
+                        if (ag0_same && ctx->l2w_ready && ctx->l2w_r_bank > 0 && r_cap > 0) {
+                            /* Cached-Y costs only ~20 us (0.08 solve); always reuse paid-for bank! */
+                            try_reason = is_exact ? 3 : 1;
+                            ctx->l2w_pending_mode = 1;
+                        } else {
+                            try_reason = is_exact ? 3 : 1;
+                        }
                     } else {
-                        ctx->n_chord_refac_jtol++;
+                        /* Try Tier L2-W (Cached or Incremental Multi-RHS Woodbury) when ag0 is within tol! */
+                        int l2w_picked = 0;
+                        if (ag0_same && l2w_precomp && ctx->l2w_ready && r_cap > 0) {
+                            if (l2w_knew == 0 && ctx->l2w_r_bank > 0) {
+                                /* All active rows already live in VRAM bank Y! Only 1 RHS solve! */
+                                try_reason = is_exact ? 3 : 2;
+                                ctx->l2w_pending_mode = 1;
+                                l2w_picked = 1;
+                            } else if (l2w_knew >= 1 && l2w_knew <= k_new_max &&
+                                       (ctx->l2w_r_bank + l2w_knew <= r_cap)) {
+                                int b = cudss_l2w_pick_bucket(ctx, l2w_knew + 1);
+                                if (b >= 0) {
+                                    int B = k_l2w_buckets[b];
+                                    double ex = cudss_l2w_bucket_extra_eq(B);
+                                    if (ex < 0.70 * R_cur && (ctx->l2w_cum_extra_eq + ex < l2w_ski_lim)) {
+                                        /* Speculative free bucket padding with runner-up rows */
+                                        int kn = l2w_knew;
+                                        int kr = (l2w_krun > 64) ? 64 : l2w_krun;
+                                        uint32_t ig = ctx->l2w_iter_gen;
+                                        uint32_t bg = ctx->l2w_bank_gen;
+                                        for (int ri = 0; ri < kr && (kn + 1) < B && (ctx->l2w_r_bank + kn) < r_cap; ++ri) {
+                                            int rr = ctx->h_w_run_rows[ri];
+                                            if (ctx->h_w_bank_gen[rr] != bg && ctx->h_w_iter_gen[rr] != ig) {
+                                                ctx->h_w_iter_gen[rr] = ig;
+                                                ctx->h_w_new_rows[kn++] = rr;
+                                            }
+                                        }
+                                        try_reason = is_exact ? 3 : 2;
+                                        ctx->l2w_pending_mode = 2;
+                                        ctx->l2w_pending_knew = kn;
+                                        ctx->l2w_pending_bucket = b;
+                                        l2w_picked = 1;
+                                    }
+                                }
+                            }
+                        }
+                        if (!l2w_picked) {
+                            if (ctx->gmres_en > 0 && ctx->gmres_ready &&
+                                k_bad_lim > 0 && n_jbad <= k_bad_lim && ski_ok) {
+                                try_reason = is_exact ? 3 : 2;
+                            } else {
+                                ctx->n_chord_refac_jtol++;
+                            }
+                        }
                     }
                 }
             }
@@ -2277,6 +2793,7 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
             ctx->chord_force_refac = 0;
             ctx->gmres_cum_extra = 0;
             ctx->gmres_prev_m = 0;
+            cudss_l2w_reset_bank(ctx);
         }
 
         if (ctx->t1_lin_preassembled && ctx->t1_preassembled_ag0 == km->CUDSS_t1_ag0) {
@@ -2303,6 +2820,7 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
         ctx->t1_lin_preassembled = 0;
         ctx->t1_h_ax_nl_ready = 0;
         ctx->chord_fac_valid = 0;
+        cudss_l2w_reset_bank(ctx);
         /* Standard full host Ax upload (DC OP, MODEINITTRAN, or T1=0) */
         cudaError_t ce = cudaMemcpyAsync(ctx->d_Ax, km->KLUmatrixAx,
                                          (size_t) ctx->nz * sizeof(double),
@@ -2329,7 +2847,7 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
 
     /* Step 2A: T1-3 Fused Async Single-Stream Path for Refactorization */
     if (phase == CUDSS_PHASE_REFACTORIZATION && ctx->t1_async_fused) {
-        int cal_r = (ctx->gmres_en > 0 && ctx->ev_cal0 && ctx->ev_cal1 &&
+        int cal_r = ((ctx->gmres_en > 0 || ctx->l2w_en > 0) && ctx->ev_cal0 && ctx->ev_cal1 &&
                      ((ctx->n_refactor >= 2 && ctx->n_refactor <= 5) || ((ctx->n_refactor & 63) == 4)));
         if (ctx->profile_gpu) cudaEventRecord(ctx->ev_t1, g_cudss_stream);
         if (cal_r) cudaEventRecord(ctx->ev_cal0, g_cudss_stream);
@@ -2344,6 +2862,7 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
             cudaStreamSynchronize(g_cudss_stream);
             ctx->cal_pending_type = 0;
             ctx->chord_fac_valid = 0;
+            cudss_l2w_reset_bank(ctx);
             ctx->n_singular++;
             if (km->KLUmatrixCommon) km->KLUmatrixCommon->status = KLU_SINGULAR;
             return E_SINGULAR;
@@ -2372,6 +2891,16 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
             ctx->pivot_type = 0;
             cudssPivotType_t pt_auto = CUDSS_PIVOT_AUTO;
             cudssConfigSet(ctx->config, CUDSS_CONFIG_PIVOT_TYPE, &pt_auto, sizeof(pt_auto));
+            if (ctx->fac_alg_user < 0) {
+                cudssFactorizationAlg_t falg_def = CUDSS_FACTORIZATION_ALG_DEFAULT;
+                cudssConfigSet(ctx->config, CUDSS_CONFIG_FACTORIZATION_ALG, &falg_def, sizeof(falg_def));
+            }
+            if (ctx->static_eps_user != 0) {
+                cudssPivotEpsilonAlg_t ealg = CUDSS_PIVOT_EPSILON_ALG_STATIC;
+                double eps = 1e-15;
+                cudssConfigSet(ctx->config, CUDSS_CONFIG_PIVOT_EPSILON_ALG, &ealg, sizeof(ealg));
+                cudssConfigSet(ctx->config, CUDSS_CONFIG_PIVOT_EPSILON, &eps, sizeof(eps));
+            }
             if (ctx->verbose) {
                 fprintf(stderr, "[ngspice-cuDSS] PIVOT_NONE failed in sync factor (st=%d, info=%d); permanently latching CUDSS_PIVOT_AUTO\n",
                         (int) st, info);
@@ -2395,6 +2924,7 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
 
     if (st != CUDSS_STATUS_SUCCESS || info != 0) {
         ctx->chord_fac_valid = 0;
+        cudss_l2w_reset_bank(ctx);
         ctx->n_singular++;
         if (km->KLUmatrixCommon) {
             km->KLUmatrixCommon->status = KLU_SINGULAR;
@@ -2415,7 +2945,7 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
     return 0;
 }
 
-static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
+static int cudss_klu_solve_ex(KLUmatrix *km, double *host_vec)
 {
     CudssKluCtx *ctx = (CudssKluCtx *) km->CUDSSctx;
     double *b_copy = NULL;
@@ -2427,17 +2957,15 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
 
     if (ctx->check_res && ctx->n_solve < 5) {
         b_copy = (double *) malloc((size_t) ctx->n * sizeof(double));
-        if (b_copy) memcpy(b_copy, km->KLUmatrixIntermediate, (size_t) ctx->n * sizeof(double));
+        if (b_copy) memcpy(b_copy, host_vec, (size_t) ctx->n * sizeof(double));
     }
 
-    cudaError_t ce = cudaMemcpyAsync(ctx->d_b, km->KLUmatrixIntermediate,
+    int used_gmres_rhs_buf = 0;
+    cudaError_t ce = cudaMemcpyAsync(ctx->d_b, host_vec,
                                      (size_t) ctx->n * sizeof(double),
                                      cudaMemcpyHostToDevice, g_cudss_stream);
     if (ce != cudaSuccess) {
-        ctx->pending_async_refac = 0;
-        ctx->cal_pending_type = 0;
-        free(b_copy);
-        return 0;
+        goto solve_early_err;
     }
 
     /* Tier L2-C: Zero-copy double-buffered d_x_prev swap on transient NR iter >= 2! */
@@ -2450,7 +2978,6 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
         if (cudssMatrixSetValues(ctx->matX, ctx->d_x) == CUDSS_STATUS_SUCCESS) {
             has_d_x_prev = 1;
         } else {
-            /* Swap back if SetValues rejected (never expected on cuDSS 1.0) */
             ctx->d_x = ctx->d_x_prev;
             ctx->d_x_prev = tmp_x;
         }
@@ -2458,20 +2985,22 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
 
     /* Step 1: Always preserve exact uncorrected b_tot = b_host + d_b_C in ctx->d_b */
     km->CUDSS_chord_res_fail = 0;
-    int was_chord = ctx->pending_chord_solve;
+    int was_chord    = ctx->pending_chord_solve;
     int gmres_reason = ctx->pending_gmres_reason;
-    ctx->pending_chord_solve = 0;
+    int l2w_mode     = ctx->l2w_pending_mode;
+    int l2w_knew     = ctx->l2w_pending_knew;
+    int l2w_bucket   = ctx->l2w_pending_bucket;
+    ctx->pending_chord_solve  = 0;
     ctx->pending_gmres_reason = 0;
+    ctx->l2w_pending_mode     = 0;
+    ctx->l2w_pending_knew     = 0;
+    ctx->l2w_pending_bucket   = -1;
     int chord_did_corr = 0;
-    int used_gmres_rhs_buf = 0;
     const double *d_b_C_ptr = (km->CUDSS_t1_gpucap_add_rhs && ctx->gpucap_ready) ? ctx->d_b_C : NULL;
 
     if (d_b_C_ptr != NULL) {
         if (cudss_t1_vec_add_inplace_gpu(ctx->d_b, d_b_C_ptr, ctx->n, g_cudss_stream) != 0) {
-            ctx->pending_async_refac = 0;
-            ctx->cal_pending_type = 0;
-            free(b_copy);
-            return 0;
+            goto solve_early_err;
         }
         if (b_copy) {
             cudaMemcpyAsync(b_copy, ctx->d_b, (size_t) ctx->n * sizeof(double),
@@ -2496,7 +3025,7 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
             ce = cudaMemcpyAsync(ctx->d_x_prev, ctx->h_x_prev,
                                  (size_t) ctx->n * sizeof(double),
                                  cudaMemcpyHostToDevice, g_cudss_stream);
-            if (ce != cudaSuccess) { ctx->pending_async_refac = 0; ctx->cal_pending_type = 0; free(b_copy); return 0; }
+            if (ce != cudaSuccess) { goto solve_early_err; }
             has_d_x_prev = 1;
         }
         if (cudss_t1_chord_rhs_correct_oob_gpu(
@@ -2504,32 +3033,122 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
                 ctx->d_Ax_NL_fac, ctx->d_Ax_NL, ctx->d_x_prev,
                 ctx->d_Ap, ctx->d_Ai, ctx->d_Ax_Clin,
                 ctx->chord_ag0_fac - ctx->chord_cur_ag0, ctx->n, g_cudss_stream) != 0) {
-            ctx->pending_async_refac = 0;
-            ctx->cal_pending_type = 0;
-            free(b_copy);
-            return 0;
+            goto solve_early_err;
         }
-        if (cudssMatrixSetValues(ctx->matB, ctx->d_gmres_rhs) != CUDSS_STATUS_SUCCESS) {
-            ctx->pending_async_refac = 0;
-            ctx->cal_pending_type = 0;
-            free(b_copy);
-            return 0;
-        }
-        used_gmres_rhs_buf = 1;
         chord_did_corr = 1;
     }
 
+    const double rtol_target = (gmres_reason == 3 || ctx->gmres_exact_mode)
+                               ? ctx->gmres_exact_rtol
+                               : ((ctx->chord_rtol > 0.0) ? ctx->chord_rtol : 1.0);
+    const double ag_ref_s    = (fabs(ctx->chord_ag0_fac) < 1.0) ? 1.0 : fabs(ctx->chord_ag0_fac);
+    const int ag0_same_s     = (fabs(ctx->chord_cur_ag0 - ctx->chord_ag0_fac) <= 1.0e-7 * ag_ref_s);
+    const double R_solve     = cudss_gmres_est_ratio(ctx);
+    const int use_l2w_this   = (l2w_mode > 0 && ctx->l2w_ready && chord_did_corr);
+    const int track_bad_rows = (chord_did_corr && ag0_same_s && ctx->l2w_ready && ctx->l2w_en > 0);
+    const int write_gmres_v0 = (use_gmres && (!use_l2w_this || R_solve >= 7.0));
+    const double *d_x1_ptr   = ctx->d_x;
+
     int prof_this = (ctx->profile_gpu && (ctx->pending_async_refac || was_chord));
-    int cal_s = (ctx->gmres_en > 0 && ctx->ev_cal0 && ctx->ev_cal1 &&
-                 ctx->cal_pending_type == 0 &&
+    /* Calibrate single-RHS T_solve ONLY on nrhs==1 solves (never Multi-RHS L2-W grow!) */
+    int cal_s = ((ctx->gmres_en > 0 || ctx->l2w_en > 0) && ctx->ev_cal0 && ctx->ev_cal1 &&
+                 ctx->cal_pending_type == 0 && !(use_l2w_this && l2w_mode == 2) &&
                  ((ctx->n_solve >= 3 && ctx->n_solve <= 7) || ((ctx->n_solve & 63) == 5)));
     if (prof_this) cudaEventRecord(ctx->ev_t3, g_cudss_stream);
     if (cal_s) {
         cudaEventRecord(ctx->ev_cal0, g_cudss_stream);
         ctx->cal_pending_type = 2;
     }
-    cudssStatus_t st = cudssExecute(g_cudss_handle, CUDSS_PHASE_SOLVE,
-                                    ctx->config, ctx->data, ctx->matA, ctx->matX, ctx->matB);
+
+    cudssStatus_t st = CUDSS_STATUS_SUCCESS;
+    int l2w_apply_err = 0;
+    if (use_l2w_this && l2w_mode == 2 && l2w_knew > 0 && l2w_bucket >= 0) {
+        /* Branch A: Incremental Multi-RHS Woodbury (P [Y_new | x_1] = [E_{R_new} | b_chord]) */
+        int r_old = ctx->l2w_r_bank;
+        int r_new = r_old + l2w_knew;
+        int B = k_l2w_buckets[l2w_bucket];
+        ctx->n_l2w_calls++;
+        ctx->n_l2w_mrhs++;
+
+        ce = cudaMemcpyAsync(ctx->d_w_new_rows, ctx->h_w_new_rows,
+                             (size_t) l2w_knew * sizeof(int),
+                             cudaMemcpyHostToDevice, g_cudss_stream);
+        if (ce != cudaSuccess ||
+            cudss_t1_woodbury_prepare_mrhs_gpu(
+                ctx->n, r_old, l2w_knew, B, ctx->d_w_new_rows,
+                ctx->d_w_bank_rows, ctx->d_w_row_slot,
+                ctx->d_gmres_rhs, ctx->d_B_mrhs, g_cudss_stream) != 0) {
+            st = CUDSS_STATUS_EXECUTION_FAILED;
+        } else {
+            /* Advance host & GPU bank state atomically only after d_w_bank_rows/d_w_row_slot are registered */
+            uint32_t bg = ctx->l2w_bank_gen;
+            for (int i = 0; i < l2w_knew; ++i) {
+                ctx->h_w_bank_gen[ctx->h_w_new_rows[i]] = bg;
+            }
+            ctx->l2w_r_bank = r_new;
+            if (r_new > ctx->l2w_max_bank) ctx->l2w_max_bank = r_new;
+            ctx->n_l2w_rows_added += l2w_knew;
+
+            if (cudssMatrixSetValues(ctx->matX_mrhs[l2w_bucket],
+                                     ctx->d_Y + (size_t) r_old * (size_t) ctx->n) != CUDSS_STATUS_SUCCESS) {
+                st = CUDSS_STATUS_EXECUTION_FAILED;
+            } else {
+                st = cudssExecute(g_cudss_handle, CUDSS_PHASE_SOLVE,
+                                  ctx->config, ctx->data, ctx->matA,
+                                  ctx->matX_mrhs[l2w_bucket], ctx->matB_mrhs[l2w_bucket]);
+                if (st == CUDSS_STATUS_SUCCESS) {
+                    d_x1_ptr = ctx->d_Y + (size_t) r_new * (size_t) ctx->n;
+                    l2w_apply_err = cudss_t1_woodbury_apply_gpu(
+                        ctx->n, r_new, ctx->d_w_bank_rows,
+                        ctx->d_nl_csr_row, ctx->d_nl_csr_col, ctx->d_nl_csr_nlk,
+                        ctx->d_Ax_NL_fac, ctx->d_Ax_NL,
+                        ctx->d_Ap, ctx->d_Ai, ctx->d_Ax_Clin,
+                        ctx->chord_cur_ag0 - ctx->chord_ag0_fac,
+                        ctx->d_Y, d_x1_ptr, ctx->d_x_prev,
+                        ctx->d_w_M, ctx->d_w_u, ctx->d_w_val, ctx->d_w_singular,
+                        ctx->d_x, g_cudss_stream);
+                    if (l2w_apply_err != 0) st = CUDSS_STATUS_EXECUTION_FAILED;
+                }
+            }
+        }
+    } else if (use_l2w_this && l2w_mode == 1 && ctx->l2w_r_bank > 0) {
+        /* Branch B: Cached-Y Woodbury (k_new == 0, nrhs = 1 + 12 us GPU Woodbury!) */
+        ctx->n_l2w_calls++;
+        ctx->n_l2w_cached++;
+        used_gmres_rhs_buf = 1;
+        if (cudssMatrixSetValues(ctx->matB, ctx->d_gmres_rhs) != CUDSS_STATUS_SUCCESS ||
+            cudssMatrixSetValues(ctx->matX, ctx->d_w_x1) != CUDSS_STATUS_SUCCESS) {
+            st = CUDSS_STATUS_EXECUTION_FAILED;
+        } else {
+            st = cudssExecute(g_cudss_handle, CUDSS_PHASE_SOLVE,
+                              ctx->config, ctx->data, ctx->matA, ctx->matX, ctx->matB);
+            if (st == CUDSS_STATUS_SUCCESS) {
+                d_x1_ptr = ctx->d_w_x1;
+                l2w_apply_err = cudss_t1_woodbury_apply_gpu(
+                    ctx->n, ctx->l2w_r_bank, ctx->d_w_bank_rows,
+                    ctx->d_nl_csr_row, ctx->d_nl_csr_col, ctx->d_nl_csr_nlk,
+                    ctx->d_Ax_NL_fac, ctx->d_Ax_NL,
+                    ctx->d_Ap, ctx->d_Ai, ctx->d_Ax_Clin,
+                    ctx->chord_cur_ag0 - ctx->chord_ag0_fac,
+                    ctx->d_Y, d_x1_ptr, ctx->d_x_prev,
+                    ctx->d_w_M, ctx->d_w_u, ctx->d_w_val, ctx->d_w_singular,
+                    ctx->d_x, g_cudss_stream);
+                if (l2w_apply_err != 0) st = CUDSS_STATUS_EXECUTION_FAILED;
+            }
+        }
+    } else {
+        /* Branch C: Standard Refactor solve or bare Chord/GMRES solve */
+        if (chord_did_corr) {
+            used_gmres_rhs_buf = 1;
+            if (cudssMatrixSetValues(ctx->matB, ctx->d_gmres_rhs) != CUDSS_STATUS_SUCCESS) {
+                goto solve_early_err;
+            }
+        }
+        st = cudssExecute(g_cudss_handle, CUDSS_PHASE_SOLVE,
+                          ctx->config, ctx->data, ctx->matA, ctx->matX, ctx->matB);
+        d_x1_ptr = ctx->d_x;
+    }
+
     if (cal_s) cudaEventRecord(ctx->ev_cal1, g_cudss_stream);
     if (prof_this) cudaEventRecord(ctx->ev_t4, g_cudss_stream);
 
@@ -2544,43 +3163,56 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
 
     if (st == CUDSS_STATUS_SUCCESS) {
         if (chord_did_corr && ctx->d_chord_stats && ctx->h_chord_stats) {
-            /* Fused exact GPU KCL/KVL residual + NIconvTest + isfinite + GMRES v0/tol/beta2 */
-            cudss_t1_chord_res_infnorm_gpu(
-                ctx->d_nl_csr_row, ctx->d_nl_csr_col, ctx->d_nl_csr_nlk,
-                ctx->d_Ax_NL_fac, ctx->d_Ax_NL, ctx->d_x, ctx->d_x_prev,
-                ctx->d_Ap, ctx->d_Ai, ctx->d_Ax_Clin, ctx->d_is_volt,
-                ctx->chord_ag0_fac - ctx->chord_cur_ag0, ctx->chord_cur_ag0,
-                c_abstol, c_reltol, c_vntol, check_conv_gpu, ctx->n,
-                NULL,
-                use_gmres ? ctx->d_gmres_V : NULL,
-                use_gmres ? ctx->d_gmres_tol : NULL,
-                ctx->d_chord_bres, ctx->d_chord_bdv, ctx->d_niconv_bnc,
-                use_gmres ? ctx->d_chord_bb2 : NULL,
-                ctx->chord_res_blocks, ctx->d_chord_stats, g_cudss_stream);
-            cudaMemcpyAsync(ctx->h_chord_stats, ctx->d_chord_stats,
-                            (use_gmres ? 4 : 3) * sizeof(double), cudaMemcpyDeviceToHost, g_cudss_stream);
-            did_gpu_stats = 2;
+            /* Fused exact GPU KCL/KVL residual + NIconvTest + isfinite + GMRES v0 + bad-row capture */
+            if (cudss_t1_chord_res_infnorm_gpu(
+                    ctx->d_nl_csr_row, ctx->d_nl_csr_col, ctx->d_nl_csr_nlk,
+                    ctx->d_Ax_NL_fac, ctx->d_Ax_NL, ctx->d_x, ctx->d_x_prev,
+                    ctx->d_Ap, ctx->d_Ai, ctx->d_Ax_Clin, ctx->d_is_volt,
+                    ctx->chord_ag0_fac - ctx->chord_cur_ag0, ctx->chord_cur_ag0,
+                    c_abstol, c_reltol, c_vntol, check_conv_gpu, ctx->n,
+                    NULL,
+                    use_l2w_this ? ctx->d_w_row_slot : NULL,
+                    use_l2w_this ? ctx->d_w_val : NULL,
+                    use_l2w_this ? ctx->d_w_singular : NULL,
+                    track_bad_rows ? rtol_target : 0.0,
+                    track_bad_rows ? ctx->d_res_bad_rows : NULL,
+                    track_bad_rows ? ctx->d_res_bad_cnt : NULL,
+                    track_bad_rows ? 24 : 0,
+                    write_gmres_v0 ? ctx->d_gmres_V : NULL,
+                    write_gmres_v0 ? ctx->d_gmres_tol : NULL,
+                    ctx->d_chord_bres, ctx->d_chord_bdv, ctx->d_niconv_bnc,
+                    write_gmres_v0 ? ctx->d_chord_bb2 : NULL,
+                    ctx->chord_res_blocks, ctx->d_chord_stats, g_cudss_stream) != 0) {
+                st = CUDSS_STATUS_EXECUTION_FAILED;
+            } else {
+                cudaError_t ce_st = cudaMemcpyAsync(ctx->h_chord_stats, ctx->d_chord_stats,
+                                                    ((write_gmres_v0 || track_bad_rows) ? 5 : 3) * sizeof(double),
+                                                    cudaMemcpyDeviceToHost, g_cudss_stream);
+                if (ce_st != cudaSuccess) ce = ce_st;
+                else did_gpu_stats = 2;
+            }
         } else if (ctx->gpu_niconv_en && ctx->d_niconv_bnc && ctx->d_chord_stats && ctx->h_chord_stats) {
-            /* Fast 3 us GPU isfinite + NIconvTest for Refactor solves */
-            cudss_t1_niconv_gpu(
-                ctx->d_x, ctx->d_x_prev, ctx->d_is_volt,
-                c_abstol, c_reltol, c_vntol, check_conv_gpu, ctx->n,
-                ctx->d_niconv_bnc, ctx->niconv_blocks, ctx->d_chord_stats, g_cudss_stream);
-            cudaMemcpyAsync(ctx->h_chord_stats + 2, ctx->d_chord_stats + 2,
-                            sizeof(double), cudaMemcpyDeviceToHost, g_cudss_stream);
-            did_gpu_stats = 1;
+            if (cudss_t1_niconv_gpu(
+                    ctx->d_x, ctx->d_x_prev, ctx->d_is_volt,
+                    c_abstol, c_reltol, c_vntol, check_conv_gpu, ctx->n,
+                    ctx->d_niconv_bnc, ctx->niconv_blocks, ctx->d_chord_stats, g_cudss_stream) != 0) {
+                st = CUDSS_STATUS_EXECUTION_FAILED;
+            } else {
+                cudaError_t ce_st = cudaMemcpyAsync(ctx->h_chord_stats + 2, ctx->d_chord_stats + 2,
+                                                    sizeof(double), cudaMemcpyDeviceToHost, g_cudss_stream);
+                if (ce_st != cudaSuccess) ce = ce_st;
+                else did_gpu_stats = 1;
+            }
         }
-        /* For Refactor solves & ordinary m=0 Chord (reason<=1), overlap D2H(d_x) in same sync!
-         * For jtol-bypass / exact-Newton Krylov (reason>=2), skip premature D2H until GMRES finishes. */
-        if (!use_gmres || gmres_reason <= 1) {
-            ce = cudaMemcpyAsync(km->KLUmatrixIntermediate, ctx->d_x,
+        if (st == CUDSS_STATUS_SUCCESS && (use_l2w_this || !use_gmres || gmres_reason <= 1)) {
+            ce = cudaMemcpyAsync(host_vec, ctx->d_x,
                                  (size_t) ctx->n * sizeof(double),
                                  cudaMemcpyDeviceToHost, g_cudss_stream);
             did_d2h_x = 1;
         }
     }
     if (prof_this && ctx->ev_t5) cudaEventRecord(ctx->ev_t5, g_cudss_stream);
-    /* SINGLE sync point per NR iteration (on m=0 fast path and standard refactors) */
+    /* SINGLE sync point per NR iteration (on Refactor, m=0 Chord, and L2-W fast paths) */
     cudaStreamSynchronize(g_cudss_stream);
     {
         int cal_t = ctx->cal_pending_type;
@@ -2611,19 +3243,25 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
         ctx->prof_iters++;
     }
 
-    /* Guard against non-finite solutions & run Tier L2-K Row-Weighted Right-GMRES when needed */
+    if (use_l2w_this) {
+        double ex = (l2w_mode == 2 && l2w_bucket >= 0) ? cudss_l2w_bucket_extra_eq(k_l2w_buckets[l2w_bucket]) : 0.08;
+        ctx->l2w_cum_extra_eq += ex;
+    }
+
     int was_async = ctx->pending_async_refac;
     ctx->pending_async_refac = 0;
     int ok = (st == CUDSS_STATUS_SUCCESS && ce == cudaSuccess);
     double max_dv = 0.0;
     double max_res = 0.0;
     double beta2 = 0.0;
+    int n_res_bad = 0;
     if (ok) {
         if (did_gpu_stats == 2) {
-            max_res = ctx->h_chord_stats[0];
-            max_dv  = ctx->h_chord_stats[1];
+            max_res   = ctx->h_chord_stats[0];
+            max_dv    = ctx->h_chord_stats[1];
             double nc_flag = ctx->h_chord_stats[2];
-            beta2   = use_gmres ? ctx->h_chord_stats[3] : 0.0;
+            beta2     = write_gmres_v0 ? ctx->h_chord_stats[3] : 0.0;
+            n_res_bad = track_bad_rows ? (int) (ctx->h_chord_stats[4] + 0.5) : 0;
             if (!isfinite(max_res) || !isfinite(max_dv) || !isfinite(beta2) ||
                 max_res > 1.0e200 || nc_flag >= 1.5) {
                 ok = 0;
@@ -2640,7 +3278,7 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
                 km->CUDSS_gpu_niconv_noncon = (nc_flag >= 0.5) ? 1 : 0;
             }
         } else if (did_d2h_x) {
-            const double * __restrict__ x = km->KLUmatrixIntermediate;
+            const double * __restrict__ x = host_vec;
             const int n = ctx->n;
             for (int i = 0; i < n; ++i) {
                 if (!isfinite(x[i])) { ok = 0; break; }
@@ -2648,35 +3286,29 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
         }
     }
 
-    /* Tier L2-K: Row-Weighted Matrix-Free Stale-LU Right-GMRES(m <= 6) + In-Place Fallback */
-    if (use_gmres && chord_did_corr) {
-        const double rtol_target = (gmres_reason == 3 || ctx->gmres_exact_mode)
-                                   ? ctx->gmres_exact_rtol
-                                   : ((ctx->chord_rtol > 0.0) ? ctx->chord_rtol : 1.0);
+    /* Tier L2-W (Woodbury + Post-Solve Top-k Expansion) + Tier L2-K (GMRES) + In-Place Fallback */
+    if ((use_gmres || use_l2w_this || track_bad_rows) && chord_did_corr) {
         if (ok && max_res <= rtol_target) {
-            /* m=0 satisfied target residual directly! */
             if (!did_d2h_x) {
-                ce = cudaMemcpyAsync(km->KLUmatrixIntermediate, ctx->d_x,
+                ce = cudaMemcpyAsync(host_vec, ctx->d_x,
                                      (size_t) ctx->n * sizeof(double),
                                      cudaMemcpyDeviceToHost, g_cudss_stream);
                 cudaStreamSynchronize(g_cudss_stream);
                 if (ce != cudaSuccess) ok = 0;
                 did_d2h_x = 1;
             }
-            if (gmres_reason == 3 || ctx->gmres_exact_mode) {
+            if (use_l2w_this) {
+                ctx->n_l2w_ok++;
+                chord_did_corr = 0;
+            } else if (gmres_reason == 3 || ctx->gmres_exact_mode) {
                 if (gmres_reason == 3) ctx->n_gmres_exact_m0++;
-                /* P1-1: Exact-Newton m=0 pass should not enter loose-Chord dv stall gate */
                 chord_did_corr = 0;
             }
             ctx->gmres_prev_m = 0;
         } else {
-            /* Eisenstat-Walker Inexact-Newton gate on ordinary Chord (reason==1):
-             * If nodal voltages have NOT converged yet (nc_flag >= 0.5) and residual is not
-             * stalling, skip GMRES/fallback and let the zero-cost m=0 Chord step advance Newton!
-             * Fire GMRES rescue (or zero-CKTload In-Place Refactor when R<4.0 -> m_max=0) ONLY
-             * when voltages already converged (KCL res is sole blocker) or on stall / failure. */
             int need_rescue = 1;
-            if (gmres_reason == 1 && ok) {
+            const int is_exact_nr = (gmres_reason == 3 || ctx->gmres_exact_mode) ? 1 : 0;
+            if (!is_exact_nr && (gmres_reason == 1 || use_l2w_this) && ok && max_res < 1.0e90) {
                 int volt_conv = (check_conv_gpu && did_gpu_stats == 2 && ctx->h_chord_stats[2] < 0.5);
                 int stalling  = ((km->CUDSS_chord_iterno >= 2 && max_res > ctx->chord_stall_res) ||
                                  (max_res > 1.0e4) ||
@@ -2686,15 +3318,147 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
                 }
             }
             if (!need_rescue) {
+                if (use_l2w_this) ctx->n_l2w_ok++;
                 ctx->gmres_prev_m = 0;
             } else {
-            /* Either m=0 exceeded rtol_target (or failed numerically) -> try GMRES, else in-place GPU Refactor! */
+            int l2w_verified   = 0;
             int gmres_verified = 0;
+            int did_expand_try = 0;
+            const int is_exact = (gmres_reason == 3 || ctx->gmres_exact_mode) ? 1 : 0;
+            const double R_loop = cudss_gmres_est_ratio(ctx);
+
+            /* 1-Pass Post-Solve Top-k L2-W Expansion (reuses already-computed x_1 in VRAM!) */
+            if (ok && max_res < 1.0e90 && track_bad_rows && n_res_bad >= 1 && n_res_bad <= 24) {
+                const int r_cap_e = cudss_l2w_r_cap(ctx);
+                const int k_max_e = cudss_l2w_k_new_max(ctx, is_exact);
+                if (r_cap_e > 0 && k_max_e > 0 && n_res_bad <= k_max_e &&
+                    (ctx->l2w_r_bank + n_res_bad <= r_cap_e)) {
+                    int b_exp = (n_res_bad == 1) ? -2 : cudss_l2w_pick_bucket(ctx, n_res_bad);
+                    double ex_exp = (n_res_bad == 1) ? 1.05 : ((b_exp >= 0) ? (cudss_l2w_bucket_extra_eq(k_l2w_buckets[b_exp]) + 1.0) : 1.0e9);
+                    if ((b_exp >= 0 || b_exp == -2) && (ctx->l2w_cum_extra_eq + ex_exp < 1.5 * R_loop)) {
+                        if (cudaMemcpy(ctx->h_res_bad_rows, ctx->d_res_bad_rows,
+                                       (size_t) n_res_bad * sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                            uint32_t bg = ctx->l2w_bank_gen;
+                            uint32_t ig = cudss_l2w_next_iter_gen(ctx);
+                            int n_add = 0;
+                            for (int bi = 0; bi < n_res_bad; ++bi) {
+                                int rr = ctx->h_res_bad_rows[bi];
+                                if (rr >= 0 && rr < ctx->n &&
+                                    ctx->h_w_bank_gen[rr] != bg && ctx->h_w_iter_gen[rr] != ig) {
+                                    ctx->h_w_iter_gen[rr] = ig;
+                                    ctx->h_w_new_rows[n_add++] = rr;
+                                }
+                            }
+                            if (n_add >= 1 && (ctx->l2w_r_bank + n_add <= r_cap_e)) {
+                                did_expand_try = 1;
+                                ctx->n_l2w_expand++;
+                                int r_old_e = ctx->l2w_r_bank;
+                                int r_new_e = r_old_e + n_add;
+
+                                /* Preserve x_1 safely in d_w_x1 before writing Y_add or updating d_x */
+                                int exp_err = 0;
+                                if (d_x1_ptr != ctx->d_w_x1) {
+                                    if (cudaMemcpyAsync(ctx->d_w_x1, d_x1_ptr,
+                                                        (size_t) ctx->n * sizeof(double),
+                                                        cudaMemcpyDeviceToDevice, g_cudss_stream) != cudaSuccess)
+                                        exp_err = 1;
+                                    d_x1_ptr = ctx->d_w_x1;
+                                }
+                                int b_idx_e = (n_add == 1) ? -2 : cudss_l2w_pick_bucket(ctx, n_add);
+                                int B_e = (n_add == 1) ? 1 : ((b_idx_e >= 0) ? k_l2w_buckets[b_idx_e] : 0);
+                                if (!exp_err && (b_idx_e >= 0 || b_idx_e == -2)) {
+                                    if (cudaMemcpyAsync(ctx->d_w_new_rows, ctx->h_w_new_rows,
+                                                        (size_t) n_add * sizeof(int),
+                                                        cudaMemcpyHostToDevice, g_cudss_stream) != cudaSuccess ||
+                                        cudss_t1_woodbury_prepare_mrhs_gpu(
+                                            ctx->n, r_old_e, n_add, B_e, ctx->d_w_new_rows,
+                                            ctx->d_w_bank_rows, ctx->d_w_row_slot,
+                                            NULL, ctx->d_B_mrhs, g_cudss_stream) != 0) {
+                                        exp_err = 1;
+                                    } else {
+                                        /* Commit host bank state atomically once GPU slots are registered */
+                                        for (int bi = 0; bi < n_add; ++bi) ctx->h_w_bank_gen[ctx->h_w_new_rows[bi]] = bg;
+                                        ctx->l2w_r_bank = r_new_e;
+                                        if (r_new_e > ctx->l2w_max_bank) ctx->l2w_max_bank = r_new_e;
+                                        ctx->n_l2w_rows_added += n_add;
+                                    }
+                                    cudssStatus_t st_e = CUDSS_STATUS_EXECUTION_FAILED;
+                                    if (!exp_err) {
+                                        if (n_add == 1) {
+                                            used_gmres_rhs_buf = 1;
+                                            if (cudssMatrixSetValues(ctx->matB, ctx->d_B_mrhs) == CUDSS_STATUS_SUCCESS &&
+                                                cudssMatrixSetValues(ctx->matX, ctx->d_Y + (size_t) r_old_e * (size_t) ctx->n) == CUDSS_STATUS_SUCCESS) {
+                                                st_e = cudssExecute(g_cudss_handle, CUDSS_PHASE_SOLVE,
+                                                                    ctx->config, ctx->data, ctx->matA, ctx->matX, ctx->matB);
+                                            }
+                                        } else {
+                                            if (cudssMatrixSetValues(ctx->matX_mrhs[b_idx_e],
+                                                                     ctx->d_Y + (size_t) r_old_e * (size_t) ctx->n) == CUDSS_STATUS_SUCCESS) {
+                                                st_e = cudssExecute(g_cudss_handle, CUDSS_PHASE_SOLVE,
+                                                                    ctx->config, ctx->data, ctx->matA,
+                                                                    ctx->matX_mrhs[b_idx_e], ctx->matB_mrhs[b_idx_e]);
+                                            }
+                                        }
+                                    }
+                                    if (!exp_err && st_e == CUDSS_STATUS_SUCCESS &&
+                                        cudss_t1_woodbury_apply_gpu(
+                                            ctx->n, r_new_e, ctx->d_w_bank_rows,
+                                            ctx->d_nl_csr_row, ctx->d_nl_csr_col, ctx->d_nl_csr_nlk,
+                                            ctx->d_Ax_NL_fac, ctx->d_Ax_NL,
+                                            ctx->d_Ap, ctx->d_Ai, ctx->d_Ax_Clin,
+                                            ctx->chord_cur_ag0 - ctx->chord_ag0_fac,
+                                            ctx->d_Y, ctx->d_w_x1, ctx->d_x_prev,
+                                            ctx->d_w_M, ctx->d_w_u, ctx->d_w_val, ctx->d_w_singular,
+                                            ctx->d_x, g_cudss_stream) == 0 &&
+                                        cudss_t1_chord_res_infnorm_gpu(
+                                            ctx->d_nl_csr_row, ctx->d_nl_csr_col, ctx->d_nl_csr_nlk,
+                                            ctx->d_Ax_NL_fac, ctx->d_Ax_NL, ctx->d_x, ctx->d_x_prev,
+                                            ctx->d_Ap, ctx->d_Ai, ctx->d_Ax_Clin, ctx->d_is_volt,
+                                            ctx->chord_ag0_fac - ctx->chord_cur_ag0, ctx->chord_cur_ag0,
+                                            c_abstol, c_reltol, c_vntol, check_conv_gpu, ctx->n,
+                                            NULL, ctx->d_w_row_slot, ctx->d_w_val, ctx->d_w_singular,
+                                            0.0, NULL, NULL, 0, NULL, NULL,
+                                            ctx->d_chord_bres, ctx->d_chord_bdv, ctx->d_niconv_bnc, NULL,
+                                            ctx->chord_res_blocks, ctx->d_chord_stats, g_cudss_stream) == 0) {
+                                        cudaError_t ce_s = cudaMemcpyAsync(ctx->h_chord_stats, ctx->d_chord_stats,
+                                                                           3 * sizeof(double), cudaMemcpyDeviceToHost, g_cudss_stream);
+                                        ce = cudaMemcpyAsync(host_vec, ctx->d_x,
+                                                             (size_t) ctx->n * sizeof(double),
+                                                             cudaMemcpyDeviceToHost, g_cudss_stream);
+                                        cudaStreamSynchronize(g_cudss_stream);
+                                        ctx->l2w_cum_extra_eq += (n_add == 1) ? 1.05 : (cudss_l2w_bucket_extra_eq(B_e) + 1.0);
+                                        if (ce_s == cudaSuccess && ce == cudaSuccess) {
+                                            max_res = ctx->h_chord_stats[0];
+                                            max_dv  = ctx->h_chord_stats[1];
+                                            double nc_flag = ctx->h_chord_stats[2];
+                                            if (isfinite(max_res) && isfinite(max_dv) &&
+                                                nc_flag < 1.5 && max_res <= rtol_target) {
+                                                l2w_verified = 1;
+                                                did_d2h_x = 1;
+                                                ok = 1;
+                                                if (check_conv_gpu) {
+                                                    km->CUDSS_gpu_niconv_valid = 1;
+                                                    km->CUDSS_gpu_niconv_noncon = (nc_flag >= 0.5) ? 1 : 0;
+                                                }
+                                                ctx->n_l2w_expand_ok++;
+                                                if (use_l2w_this) ctx->n_l2w_ok++;
+                                                chord_did_corr = 0;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            /* Tier L2-K GMRES fallback (seamlessly continues from Woodbury x_0 when R >= 7.0) */
             int m_used = 0;
             const int is_rescue = (gmres_reason == 1) ? 1 : 0;
             const int m_max = cudss_gmres_m_max(ctx, is_rescue);
-            const double R_loop = cudss_gmres_est_ratio(ctx);
-            if (ok && m_max > 0 && beta2 > 0.0 && isfinite(beta2)) {
+            if (!l2w_verified && !did_expand_try && use_gmres && write_gmres_v0 &&
+                ok && max_res < 1.0e90 && m_max > 0 && beta2 > 0.0 && isfinite(beta2)) {
                 const int n = ctx->n;
                 const double beta = sqrt(beta2);
                 double H[7][6];
@@ -2716,6 +3480,7 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
 
                 for (int j = 0; j < m_max && !gmres_err && !gmres_aborted; ++j) {
                     double *d_zj = ctx->d_gmres_Z + (size_t) j * (size_t) n;
+                    used_gmres_rhs_buf = 1;
                     if (cudssMatrixSetValues(ctx->matB, ctx->d_gmres_rhs) != CUDSS_STATUS_SUCCESS ||
                         cudssMatrixSetValues(ctx->matX, d_zj) != CUDSS_STATUS_SUCCESS ||
                         cudssExecute(g_cudss_handle, CUDSS_PHASE_SOLVE,
@@ -2729,7 +3494,7 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
                             ctx->d_nl_csr_row, ctx->d_nl_csr_col, ctx->d_nl_csr_nlk,
                             ctx->d_Ax_NL_fac, ctx->d_Ax_NL,
                             ctx->d_Ap, ctx->d_Ai, ctx->d_Ax_Clin,
-                            ctx->chord_cur_ag0 - ctx->chord_ag0_fac, /* POSITIVE +(A_cur - A_fac) */
+                            ctx->chord_cur_ag0 - ctx->chord_ag0_fac,
                             ctx->d_gmres_tol, ctx->d_gmres_V, d_zj,
                             ctx->d_gmres_w, ctx->d_gmres_dots_blk, ctx->gmres_blocks,
                             ctx->d_gmres_h1, ctx->d_gmres_h2, ctx->d_gmres_htot,
@@ -2775,16 +3540,10 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
                     m_used = j + 1;
 
                     double est_nres = fabs(g[j + 1]);
-                    /* P1-3: |g[j+1]| bounds ||W(x1)*r||_inf; apply 0.25x safety margin when budget
-                     * remains so recomputed physical tol(x_final) < tol(x1) won't falsely reject. */
                     double break_tol = (j + 1 < m_max) ? (0.25 * rtol_target) : rtol_target;
                     if (est_nres <= break_tol || h_next <= 1.0e-14 * (fabs(H[j][j]) + 1.0e-30)) {
                         break;
                     }
-                    /* Contraction abort:
-                     * - On low-R (< 8.0), abort at j=0 if < 1/stall drop.
-                     * - On high-R (>= 8.0, e.g. DSM/large PEX where 1 refac = 12..20 solves),
-                     *   non-normal Krylov often drops sharply at j=1..2 after flat j=0 -> check at j=1! */
                     if ((R_loop < 8.0 && j == 0 && est_nres > ctx->gmres_stall_ratio * beta) ||
                         (R_loop >= 8.0 && j == 1 && est_nres > ctx->gmres_stall_ratio * beta)) {
                         gmres_aborted = 1;
@@ -2798,7 +3557,6 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
                     }
                 }
 
-                /* Reconstruct x = x_1 + sum y_c * z_c and verify exact KCL residual + GPU NIconvTest */
                 if (!gmres_err && !gmres_aborted && m_used > 0) {
                     double y[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
                     int y_ok = 1;
@@ -2811,23 +3569,27 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
                     }
                     if (y_ok && cudss_t1_gmres_update_x_gpu(
                             n, m_used, ctx->d_x, ctx->d_gmres_Z, ctx->d_gmres_V,
-                            ctx->d_gmres_tol, ctx->d_gmres_rhs, y, g_cudss_stream) == 0) {
+                            ctx->d_gmres_tol, ctx->d_gmres_rhs, y, g_cudss_stream) == 0 &&
                         cudss_t1_chord_res_infnorm_gpu(
                             ctx->d_nl_csr_row, ctx->d_nl_csr_col, ctx->d_nl_csr_nlk,
                             ctx->d_Ax_NL_fac, ctx->d_Ax_NL, ctx->d_x, ctx->d_x_prev,
                             ctx->d_Ap, ctx->d_Ai, ctx->d_Ax_Clin, ctx->d_is_volt,
                             ctx->chord_ag0_fac - ctx->chord_cur_ag0, ctx->chord_cur_ag0,
                             c_abstol, c_reltol, c_vntol, check_conv_gpu, n,
-                            ctx->d_gmres_rhs, NULL, NULL,
+                            ctx->d_gmres_rhs,
+                            use_l2w_this ? ctx->d_w_row_slot : NULL,
+                            use_l2w_this ? ctx->d_w_val : NULL,
+                            use_l2w_this ? ctx->d_w_singular : NULL,
+                            0.0, NULL, NULL, 0, NULL, NULL,
                             ctx->d_chord_bres, ctx->d_chord_bdv, ctx->d_niconv_bnc, NULL,
-                            ctx->chord_res_blocks, ctx->d_chord_stats, g_cudss_stream);
-                        cudaMemcpyAsync(ctx->h_chord_stats, ctx->d_chord_stats,
-                                        3 * sizeof(double), cudaMemcpyDeviceToHost, g_cudss_stream);
-                        ce = cudaMemcpyAsync(km->KLUmatrixIntermediate, ctx->d_x,
+                            ctx->chord_res_blocks, ctx->d_chord_stats, g_cudss_stream) == 0) {
+                        cudaError_t ce_s = cudaMemcpyAsync(ctx->h_chord_stats, ctx->d_chord_stats,
+                                                           3 * sizeof(double), cudaMemcpyDeviceToHost, g_cudss_stream);
+                        ce = cudaMemcpyAsync(host_vec, ctx->d_x,
                                              (size_t) n * sizeof(double),
                                              cudaMemcpyDeviceToHost, g_cudss_stream);
                         cudaStreamSynchronize(g_cudss_stream);
-                        if (ce == cudaSuccess) {
+                        if (ce_s == cudaSuccess && ce == cudaSuccess) {
                             max_res = ctx->h_chord_stats[0];
                             max_dv  = ctx->h_chord_stats[1];
                             double nc_flag = ctx->h_chord_stats[2];
@@ -2850,8 +3612,6 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
                                     ctx->chord_force_refac = 1;
                                 }
                                 ctx->gmres_prev_m = m_used;
-                                /* P1-1: Verified Krylov solve is exact within rtol_target; do not
-                                 * let loose-Chord dv stall check force false refactors or poison chord_prev_res! */
                                 chord_did_corr = 0;
                             }
                         }
@@ -2864,14 +3624,16 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
             cudssMatrixSetValues(ctx->matX, ctx->d_x);
             used_gmres_rhs_buf = 0;
 
-            if (!gmres_verified) {
+            if (!l2w_verified && !gmres_verified) {
                 /* Seamless In-Place GPU Refactor + Solve Fallback (ZERO repeated CPU CKTload!) */
-                ctx->n_gmres_fallback++;
-                if (ctx->n_chord_skip > 0) ctx->n_chord_skip--; /* P1-4: honest net skip accounting */
-                did_gpu_stats = 0; /* P0-1: clear m=0 stats flag so GPU_NICONV=0 runs host isfinite check */
+                if (use_l2w_this || did_expand_try) ctx->n_l2w_fallback++;
+                else if (m_used > 0) ctx->n_gmres_fallback++;
+                if (ctx->n_chord_skip > 0) ctx->n_chord_skip--;
+                did_gpu_stats = 0;
                 did_d2h_x = 0;
                 km->CUDSS_gpu_niconv_valid = 0;
                 km->CUDSS_gpu_niconv_noncon = 1;
+                cudss_l2w_reset_bank(ctx);
                 if (ctx->nnz_nl > 0) {
                     double *tmp_nl = ctx->h_Ax_NL_fac;
                     ctx->h_Ax_NL_fac = ctx->h_Ax_NL;
@@ -2923,18 +3685,24 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
                                             ctx->config, ctx->data, ctx->matA, ctx->matX, ctx->matB);
                         if (st_s == CUDSS_STATUS_SUCCESS) {
                             if (ctx->gpu_niconv_en && ctx->d_niconv_bnc && ctx->d_chord_stats && ctx->h_chord_stats) {
-                                cudss_t1_niconv_gpu(
-                                    ctx->d_x, ctx->d_x_prev, ctx->d_is_volt,
-                                    c_abstol, c_reltol, c_vntol, check_conv_gpu, ctx->n,
-                                    ctx->d_niconv_bnc, ctx->niconv_blocks, ctx->d_chord_stats, g_cudss_stream);
-                                cudaMemcpyAsync(ctx->h_chord_stats + 2, ctx->d_chord_stats + 2,
-                                                sizeof(double), cudaMemcpyDeviceToHost, g_cudss_stream);
-                                did_gpu_stats = 1;
+                                if (cudss_t1_niconv_gpu(
+                                        ctx->d_x, ctx->d_x_prev, ctx->d_is_volt,
+                                        c_abstol, c_reltol, c_vntol, check_conv_gpu, ctx->n,
+                                        ctx->d_niconv_bnc, ctx->niconv_blocks, ctx->d_chord_stats, g_cudss_stream) != 0) {
+                                    st_s = CUDSS_STATUS_EXECUTION_FAILED;
+                                } else {
+                                    cudaError_t ce_st = cudaMemcpyAsync(ctx->h_chord_stats + 2, ctx->d_chord_stats + 2,
+                                                                        sizeof(double), cudaMemcpyDeviceToHost, g_cudss_stream);
+                                    if (ce_st != cudaSuccess) st_s = CUDSS_STATUS_EXECUTION_FAILED;
+                                    else did_gpu_stats = 1;
+                                }
                             }
-                            ce = cudaMemcpyAsync(km->KLUmatrixIntermediate, ctx->d_x,
-                                                 (size_t) ctx->n * sizeof(double),
-                                                 cudaMemcpyDeviceToHost, g_cudss_stream);
-                            did_d2h_x = 1;
+                            if (st_s == CUDSS_STATUS_SUCCESS) {
+                                ce = cudaMemcpyAsync(host_vec, ctx->d_x,
+                                                     (size_t) ctx->n * sizeof(double),
+                                                     cudaMemcpyDeviceToHost, g_cudss_stream);
+                                did_d2h_x = 1;
+                            }
                         }
                     }
                 }
@@ -2949,13 +3717,11 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
                         km->CUDSS_gpu_niconv_noncon = (nc_flag >= 0.5) ? 1 : 0;
                     }
                 } else if (ok && did_d2h_x) {
-                    /* P0-1: Guard NaN/Inf even when NGSPICE_CUDSS_GPU_NICONV=0 */
-                    const double * __restrict__ x = km->KLUmatrixIntermediate;
+                    const double * __restrict__ x = host_vec;
                     for (int i = 0; i < ctx->n; ++i) {
                         if (!isfinite(x[i])) { ok = 0; break; }
                     }
                 }
-                /* Hand off exact current d_Ax + untouched d_b cleanly */
                 chord_did_corr = 0;
                 was_chord = 0;
                 if (!ok) {
@@ -2972,16 +3738,17 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
         used_gmres_rhs_buf = 0;
     }
 
-    if (ok && (ctx->chord_mode > 0 || ctx->gmres_en > 0)) {
+    if (ok && (ctx->chord_mode > 0 || ctx->gmres_en > 0 || ctx->l2w_en > 0)) {
         if (chord_did_corr) {
-            /* Only reachable on m=0 pass or when GMRES=0 (legacy v0.6 Chord) */
             double rtol = (gmres_reason == 3 || ctx->gmres_exact_mode)
                           ? ctx->gmres_exact_rtol
                           : ((ctx->chord_rtol > 0.0) ? ctx->chord_rtol : 1.0);
             if (max_res > rtol) {
                 km->CUDSS_chord_res_fail = 1;
                 ctx->n_chord_res_fail++;
-                if (check_conv_gpu && did_gpu_stats == 2 && ctx->h_chord_stats[2] < 0.5) {
+                if (did_gpu_stats == 2 &&
+                    ((check_conv_gpu && ctx->h_chord_stats[2] < 0.5) ||
+                     (!check_conv_gpu && max_dv < 1.0e-5))) {
                     ctx->chord_force_refac = 1;
                 }
             }
@@ -3002,9 +3769,9 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
     }
     int chord_rec_rhs_ok = 1;
     if (!ok && was_chord && ctx->t1_gpu_ready) {
-        /* Assemble exact current d_Ax (ctx->d_b already holds untouched exact b_host + d_b_C!) */
         if (ctx->n_chord_skip > 0) ctx->n_chord_skip--;
         km->CUDSS_gpu_niconv_valid = 0;
+        cudss_l2w_reset_bank(ctx);
         cudss_t1_assemble_matrix_gpu(ctx->d_Ax, ctx->d_Ax_Gconst, ctx->d_Ax_Clin,
                                      ctx->chord_cur_ag0, ctx->d_nl_idx, ctx->d_Ax_NL,
                                      NULL, ctx->nz, ctx->nnz_nl, ctx->d_diag_idx, ctx->n_diag,
@@ -3016,24 +3783,33 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
     }
     if (!ok) {
         ctx->n_singular++;
+        cudss_l2w_reset_bank(ctx);
         int info = 0;
         cudssDataSet(g_cudss_handle, ctx->data, CUDSS_DATA_INFO, &info, sizeof(info));
         cudssStatus_t st_f = CUDSS_STATUS_EXECUTION_FAILED;
         cudssStatus_t st_s = CUDSS_STATUS_EXECUTION_FAILED;
 
-        /* Permanently latch CUDSS_PIVOT_AUTO if PIVOT_NONE failed so Recovery 1 SOLVE & Recovery 2 both use pivoting */
         int switched_pivot = 0;
         if (ctx->pivot_type != 0) {
             ctx->pivot_type = 0;
             cudssPivotType_t pt_auto = CUDSS_PIVOT_AUTO;
             cudssConfigSet(ctx->config, CUDSS_CONFIG_PIVOT_TYPE, &pt_auto, sizeof(pt_auto));
+            if (ctx->fac_alg_user < 0) {
+                cudssFactorizationAlg_t falg_def = CUDSS_FACTORIZATION_ALG_DEFAULT;
+                cudssConfigSet(ctx->config, CUDSS_CONFIG_FACTORIZATION_ALG, &falg_def, sizeof(falg_def));
+            }
+            if (ctx->static_eps_user != 0) {
+                cudssPivotEpsilonAlg_t ealg = CUDSS_PIVOT_EPSILON_ALG_STATIC;
+                double eps = 1e-15;
+                cudssConfigSet(ctx->config, CUDSS_CONFIG_PIVOT_EPSILON_ALG, &ealg, sizeof(ealg));
+                cudssConfigSet(ctx->config, CUDSS_CONFIG_PIVOT_EPSILON, &eps, sizeof(eps));
+            }
             switched_pivot = 1;
             if (ctx->verbose) {
                 fprintf(stderr, "[ngspice-cuDSS] PIVOT_NONE failed in solve; permanently latching CUDSS_PIVOT_AUTO for recovery\n");
             }
         }
 
-        /* Recovery 1: If this came from async refactor (and pivot mode did not change), retry full pivoting factorization */
         if (was_async && !switched_pivot) {
             st_f = cudssExecute(g_cudss_handle, CUDSS_PHASE_FACTORIZATION,
                                 ctx->config, ctx->data, ctx->matA, ctx->matX, ctx->matB);
@@ -3042,7 +3818,7 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
                 st_s = cudssExecute(g_cudss_handle, CUDSS_PHASE_SOLVE,
                                     ctx->config, ctx->data, ctx->matA, ctx->matX, ctx->matB);
                 if (st_s == CUDSS_STATUS_SUCCESS) {
-                    ce = cudaMemcpyAsync(km->KLUmatrixIntermediate, ctx->d_x,
+                    ce = cudaMemcpyAsync(host_vec, ctx->d_x,
                                          (size_t) ctx->n * sizeof(double),
                                          cudaMemcpyDeviceToHost, g_cudss_stream);
                 }
@@ -3050,14 +3826,13 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
             cudaStreamSynchronize(g_cudss_stream);
             ok = (st_f == CUDSS_STATUS_SUCCESS && st_s == CUDSS_STATUS_SUCCESS && ce == cudaSuccess);
             if (ok) {
-                const double * __restrict__ x = km->KLUmatrixIntermediate;
+                const double * __restrict__ x = host_vec;
                 for (int i = 0; i < ctx->n; ++i) {
                     if (!isfinite(x[i])) { ok = 0; break; }
                 }
             }
         }
 
-        /* Recovery 2: Re-run ANALYSIS + FACTORIZATION + SOLVE on current d_Ax & exact d_b */
         if (!ok && chord_rec_rhs_ok) {
             cudssStatus_t st_a = cudssExecute(g_cudss_handle, CUDSS_PHASE_ANALYSIS,
                                               ctx->config, ctx->data, ctx->matA, ctx->matX, ctx->matB);
@@ -3070,7 +3845,7 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
                     st_s = cudssExecute(g_cudss_handle, CUDSS_PHASE_SOLVE,
                                         ctx->config, ctx->data, ctx->matA, ctx->matX, ctx->matB);
                     if (st_s == CUDSS_STATUS_SUCCESS) {
-                        ce = cudaMemcpyAsync(km->KLUmatrixIntermediate, ctx->d_x,
+                        ce = cudaMemcpyAsync(host_vec, ctx->d_x,
                                              (size_t) ctx->n * sizeof(double),
                                              cudaMemcpyDeviceToHost, g_cudss_stream);
                     }
@@ -3080,16 +3855,15 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
             ok = (st_a == CUDSS_STATUS_SUCCESS && st_f == CUDSS_STATUS_SUCCESS &&
                   st_s == CUDSS_STATUS_SUCCESS && ce == cudaSuccess);
             if (ok) {
-                const double * __restrict__ x = km->KLUmatrixIntermediate;
+                const double * __restrict__ x = host_vec;
                 for (int i = 0; i < ctx->n; ++i) {
                     if (!isfinite(x[i])) { ok = 0; break; }
                 }
             }
         }
 
-        /* Recovery 3: Genuinely singular matrix at current gmin; never poison CKTrhs or GPU d_x with NaN */
         if (!ok) {
-            memset(km->KLUmatrixIntermediate, 0, (size_t) ctx->n * sizeof(double));
+            memset(host_vec, 0, (size_t) ctx->n * sizeof(double));
             if (ctx->d_x) {
                 cudaMemsetAsync(ctx->d_x, 0, (size_t) ctx->n * sizeof(double), g_cudss_stream);
                 cudaStreamSynchronize(g_cudss_stream);
@@ -3100,9 +3874,8 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
     }
 
     if (b_copy) {
-        /* Exact residual check when NGSPICE_CUDSS_CHECK_RES=1 */
         double *ax = (double *) calloc((size_t) ctx->n, sizeof(double));
-        const double *x = km->KLUmatrixIntermediate;
+        const double *x = host_vec;
         double *h_ax_full = km->KLUmatrixAx;
         double *tmp_ax = NULL;
         if (km->CUDSS_t1_load_mode == 3 && ctx->t1_gpu_ready) {
@@ -3131,6 +3904,24 @@ static int cudss_klu_solve(KLUmatrix *km, const double *host_rhs)
     ctx->d_x_prev_ready = (ok && km->CUDSS_is_tran) ? 1 : 0;
     ctx->n_solve++;
     return 1;
+
+solve_early_err:
+    if (used_gmres_rhs_buf) {
+        cudssMatrixSetValues(ctx->matB, ctx->d_b);
+        cudssMatrixSetValues(ctx->matX, ctx->d_x);
+    }
+    if (g_cudss_stream) cudaStreamSynchronize(g_cudss_stream);
+    ctx->pending_async_refac = 0;
+    ctx->cal_pending_type = 0;
+    ctx->pending_chord_solve = 0;
+    ctx->pending_gmres_reason = 0;
+    ctx->l2w_pending_mode = 0;
+    ctx->l2w_pending_knew = 0;
+    ctx->l2w_pending_bucket = -1;
+    memset(host_vec, 0, (size_t) ctx->n * sizeof(double));
+    (void) cudaGetLastError();
+    free(b_copy);
+    return 0;
 }
 
 static int64_t cudss_klu_get_lu_nnz(const KLUmatrix *km)

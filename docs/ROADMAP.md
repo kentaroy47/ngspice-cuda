@@ -51,7 +51,7 @@
 - **Unified Accuracy Presets (`NGSPICE_CUDSS_PRESET=conservative | moderate | liberal`)**:
   - Defaults to **`moderate`** on GPU (`N >= MIN_N`), keeping `NGSPICE_CUDSS=0`, `.option sparse`, `optran` (`CUDSS_in_dctran`), and small schematics (`N < MIN_N`) 100% stock `ngspice-47`.
 
-## Phase 3B — Tier L2-K Matrix-Free Stale-LU Right-GMRES & 1-GPU Multi-Corner Runner (v0.7, Current Release)
+## Phase 3B — Tier L2-K Matrix-Free Stale-LU Right-GMRES & 1-GPU Multi-Corner Runner (v0.7, Completed)
 - **Tier L2-K Row-Weighted Matrix-Free Stale-LU Right-GMRES (`NGSPICE_CUDSS_GMRES=1`)**:
   - Exploits the `5×–21×` GPU `Refactor / Solve` latency ratio on high-fill PEX by applying stale `cuDSS` LU factors (`P = A_fac`) as a right preconditioner inside a SPICE-tolerance row-weighted (`W = diag(1/tol_i)`) matrix-free CGS2 Arnoldi GMRES(`m ≤ 6`) loop entirely on GPU, using the exact compact NL delta (`A_cur - A_fac`) with zero extra `cuDSS` matrix assembly.
   - **Online `R_est = T_refac / T_solve` Calibration & Self-Adaptive Gating**: Calibrates actual GPU `Refactor / Solve` ratio per circuit after cold warmup, applies `R_est ≥ 7.0` `jtol`-bypass gating, `R_est ≥ 4.0` rescue gating, Eisenstat-Walker Inexact-Newton gating (`volt_conv || stalling`), 2-competitive ski-rental refresh policy, and seamless zero-`CKTload` in-place GPU Refactor+Solve fallback on low-fill circuits or stalled Krylov steps.
@@ -64,6 +64,19 @@
 - **1-GPU Concurrent Multi-Corner / Monte-Carlo Runner (`scripts/ngspice_cuda_batch.py`)**:
   - Empirically rejected lockstep `cuDSS` Uniform-Batch transient daemons (where divergent adaptive timesteps and `0.70^B` simultaneous refactor collapses negate batching gains), shipping a zero-dependency concurrent multi-process runner with automatic `OMP_NUM_THREADS` partitioning and shared `cuDSS` JIT cache (`2.32×` 1-GPU throughput at `B=4` on medium-fill ADC PEX under user-space MPS; `1.35×` at `B=4` on high-fill PEX with or without MPS).
 
-## Phase 3C / 4 — GPU-Resident Compact Models & OpenVAF/NVPTX (v0.8–v1.0)
-- **GPU-Resident `BSIM4v5` + VRAM-Resident NR Loop**: Evaluate compact models directly on GPU and keep `d_x`, `d_b`, `d_Ax` on-GPU across NR iterations until GPU `NIconvTest` converges, targeting `1.35×–1.8×` additional 1-GPU `.tran` speedup on active-heavy, low-fill PEX (`lu_nnz < 1M`, e.g., SAR ADCs).
+## Phase 3C — Tier L2-W Cached Incremental Woodbury, Zero-Copy Pinned RHS DMA & Auto-Recovered `PIVOT_NONE`/`MULTIBLOCK` (v0.8, Current Release)
+- **Tier L2-W Cached Incremental Partial-Row Sherman-Morrison-Woodbury (`NGSPICE_CUDSS_WOODBURY=1`)**:
+  - Exploits constant-`ag0` low-rank nonlinear perturbations (`<= 15–31` active rows) via VRAM-cached basis columns $Y = A_{\mathrm{fac}}^{-1} E_R$ solved in a single Multi-RHS `cuDSS` call (`CUDSS_SOLVE_MODE_TRANSPOSE`), followed by an exact GPU $r \times r$ capacitance solve (`k_woodbury_lu_solve` with row equilibration, subnormal guards, and 1-step FP64 iterative refinement) and amortized single-RHS `cached_Y` hits (`~20 µs`) on subsequent NR iterations.
+  - Decouples true-rank active-row collection from `jtol`/`jfloor`, skips L2-W on full-rank `Δag0 * C_lin` changes, enforces exact full-$N$ KCL/KVL residual verification on every converged timestep, and continues seamlessly into Tier L2-K Right-GMRES from the Woodbury iterate $x_0 = x_1 - Y w$ whenever residual remains above threshold.
+- **Zero-Copy Pinned `(CKTrhs, CKTrhsOld)` Direct DMA (`DCtran`-Scoped Auto-Unpin)**:
+  - Registers ngspice's host RHS vectors with `cudaHostRegister` during `.tran` for zero-staging PCIe H2D/D2H transfers and automatically unpins on every `.tran` exit (`cudss_klu_t1_register_rhs(km, NULL, NULL, 0)`) to prevent post-`.tran` pointer hazards.
+- **Auto-Recovered `CUDSS_PIVOT_NONE` + `CUDSS_FACTORIZATION_ALG_MULTIBLOCK` (`nz ≥ 180k`) in `moderate` / `liberal`**:
+  - Activates zero-pivot factorization with `STATIC_EPS=0` and a permanent automatic `CUDSS_PIVOT_AUTO` + `DEFAULT` + `STATIC_EPS=1e-15` recovery latch on singular encounter, plus `MULTIBLOCK` on `nz ≥ 180k` matrices (cutting refactor latency `3%–13%` without slowing small-LU trees).
+- **Verified 3-Machine Results (`Ada` / `Blackwell x86-64-v3` / Stock Non-CUDA CPU KLU) & Carbon Deep Audit (0 P0, 5 P1 + 6 P2 Fixed)**:
+  - PDK-free `large` (`35.6k`, `lu=6.48M`): `moderate` **`2.01 s` (`363×` vs. CPU KLU on Ada, `-10.7%` vs. v0.7, `100.0%` L2-W hit, `0` fallbacks, `RMS 3.73 mV`) / `2.54 s` (`298×` on BW, `100.0%` L2-W)**; `conservative` **`4.29 s` (`17.2 µV` RMS)**.
+  - ASAP7 7nm FinFET OSDI (`BSIM-CMG 107.0`, Blackwell): `small` **`0.99 s` (`59.1×`)**, `medium` **`1.48 s` (`134×`, `100%` L2-W; `cons` `2.55 s`, `0.0000 mV` RMS)**, `large` **`2.94 s` (`99.5%` L2-W)**, `xlarge` (`60.4k`) **`4.60 s` (`1.70×` vs. v0.6, `89.5%` skipped, `100.0%` L2-W, `0` fallbacks)**.
+  - SKY130 15-Level DSM (`53.8k`, Ada): `moderate` **`5.60 s` (`187×`, `98.1%` L2-W, `mean RMS = 0.056 mV`)**; SKY130 SAR D1 / D2 5-cycle `moderate`: **`49.2 s` (`-12.3%`, `5/5` exact) / `47.7 s` (`-9.1%`, `5/5 ≤ 1 LSB`)**, `singular = 0` everywhere.
+
+## Phase 4 — GPU-Resident Compact Models & OpenVAF/NVPTX (v0.9–v1.0)
+- **GPU-Resident `BSIM4v5` + VRAM-Resident NR Loop**: Evaluate compact models directly on GPU and keep `d_x`, `d_b`, `d_Ax` on-GPU across NR iterations until GPU `NIconvTest` converges, targeting `1.4×–1.8×` additional 1-GPU `.tran` speedup on active-heavy, low-fill PEX (`lu_nnz < 1M`, e.g., SAR ADCs where clock-edge switching exceeds low-rank Woodbury limits).
 - **OpenVAF/OSDI → NVPTX Analytical FP64 Models + Stateless `cuRAND Philox` Transient Noise**: Keep full analytical FP64 accuracy across arbitrary Verilog-A PDKs (`BSIM-CMG`, `PSP`, `HICUM`) while accelerating active device evaluation and `trannoise` ensembles on GPU.

@@ -583,7 +583,7 @@
  
  #ifdef CIDER
      int *KLUmatrixColCOOforCIDER ;             /* KLU Col Index for COO storage (for CIDER) */
-@@ -996,6 +1032,46 @@
+@@ -996,6 +1032,47 @@
  
  } KLUmatrix ;
  
@@ -594,6 +594,7 @@
 +int ngspice_cudss_t1_gpucap_enabled (void) ;
 +int cudss_klu_t1_setup_templates (KLUmatrix *km, const double *gconst_ax, const double *clin_ax) ;
 +void cudss_klu_t1_set_volt_mask (KLUmatrix *km, const unsigned char *is_volt_1based, int size) ;
++void cudss_klu_t1_register_rhs (KLUmatrix *km, double *rhs0, double *rhs1, int len) ;
 +void cudss_klu_t1_zero_nl (KLUmatrix *km) ;
 +int cudss_klu_t1_gpucap_setup (KLUmatrix *km, int n_caps, const int *pos, const int *neg,
 +                               const int *qcap, const double *capac, const double *m_arr) ;
@@ -642,7 +643,7 @@
  
  static int
  CircuitIsDigital (void)
-@@ -43,8 +46,370 @@
+@@ -43,8 +46,380 @@
      unsigned int col ;
      double *pointer ;
      unsigned int group ;
@@ -1010,10 +1011,20 @@
 +#endif
 +}
 +
++void
++cudss_klu_t1_register_rhs (KLUmatrix *km, double *rhs0, double *rhs1, int len)
++{
++#ifdef NGSPICE_CUDSS
++    cudss_klu_t1_register_rhs_impl (km, rhs0, rhs1, len) ;
++#else
++    (void) km ; (void) rhs0 ; (void) rhs1 ; (void) len ;
++#endif
++}
++
  static int
  CompareRow (const void *a, const void *b)
  {
-@@ -163,6 +528,7 @@
+@@ -163,6 +538,7 @@
  
          /* Set the Matrix as Real */
          Matrix->SMPkluMatrix->KLUmatrixIsComplex = KLUmatrixReal ;
@@ -1021,7 +1032,7 @@
  
          return ;
      }
-@@ -179,6 +545,7 @@
+@@ -179,6 +555,7 @@
          MatrixCOO [i].col = temp->col ;
          MatrixCOO [i].pointer = temp->pointer ;
          MatrixCOO [i].group = 0 ;
@@ -1029,7 +1040,7 @@
          current = temp ;
          temp = temp->next ;
          free (current->pointer) ; // We need only the memory address, we don't need to access it
-@@ -266,9 +633,9 @@
+@@ -266,9 +643,9 @@
          }
      }
  
@@ -1041,7 +1052,7 @@
      Matrix->SMPkluMatrix->KLUmatrixNZ = MatrixCOO [Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ - 1].group + 1 ;
  
      /* Allocate Diag Gmin CSC Vector */
-@@ -288,6 +655,14 @@
+@@ -288,6 +665,14 @@
      Matrix->SMPkluMatrix->KLUmatrixAxComplex = (double *) malloc (2 * Matrix->SMPkluMatrix->KLUmatrixNZ * sizeof (double)) ;
      Matrix->SMPkluMatrix->KLUmatrixIntermediate = (double *) malloc (Matrix->SMPkluMatrix->KLUmatrixN * sizeof (double)) ;
      Matrix->SMPkluMatrix->KLUmatrixIntermediateComplex = (double *) malloc (2 * Matrix->SMPkluMatrix->KLUmatrixN * sizeof (double)) ;
@@ -1056,7 +1067,7 @@
  
      /* Copy back the Matrix in partial CSC */
      for (i = 0, current_group = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ ; i++)
-@@ -298,6 +673,7 @@
+@@ -298,6 +683,7 @@
  
          Ap_COO [current_group] = MatrixCOO [i].col ;
          Matrix->SMPkluMatrix->KLUmatrixAi [current_group] = (int)MatrixCOO [i].row ;
@@ -1064,7 +1075,7 @@
          Matrix->SMPkluMatrix->KLUmatrixBindStructCOO [i].COO = MatrixCOO [i].pointer ;
          Matrix->SMPkluMatrix->KLUmatrixBindStructCOO [i].CSC = &(Matrix->SMPkluMatrix->KLUmatrixAx [current_group]) ;
          Matrix->SMPkluMatrix->KLUmatrixBindStructCOO [i].CSC_Complex = &(Matrix->SMPkluMatrix->KLUmatrixAxComplex [2 * current_group]) ;
-@@ -427,6 +803,10 @@
+@@ -427,6 +813,10 @@
              temp->row = (unsigned int)Row ;
              temp->col = (unsigned int)Col ;
              temp->pointer = (double *) malloc (sizeof (double)) ;
@@ -1075,7 +1086,7 @@
              temp->next = Matrix->SMPkluMatrix->KLUmatrixLinkedListCOO ;
              Matrix->SMPkluMatrix->KLUmatrixLinkedListCOO = temp ;
              Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ++ ;
-@@ -584,6 +964,18 @@
+@@ -584,6 +974,18 @@
            return 0 ;
          }
  
@@ -1094,7 +1105,7 @@
          if (Matrix->SMPkluMatrix->KLUloadDiagGmin) {
              LoadGmin_CSC (Matrix->SMPkluMatrix->KLUmatrixDiag, Matrix->SMPkluMatrix->KLUmatrixN, Gmin) ;
          }
-@@ -709,6 +1101,12 @@
+@@ -709,6 +1111,12 @@
  
          Matrix->SMPkluMatrix->KLUmatrixCommon->tol = PivRel ;
  
@@ -1107,7 +1118,7 @@
          if (Matrix->SMPkluMatrix->KLUmatrixNumeric != NULL) {
              klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
          }
-@@ -763,10 +1161,27 @@
+@@ -763,10 +1171,27 @@
            return 0 ;
          }
  
@@ -1136,7 +1147,7 @@
  
          if (Matrix->SMPkluMatrix->KLUmatrixNumeric != NULL) {
              klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
-@@ -897,19 +1312,44 @@
+@@ -897,19 +1322,44 @@
  
      if (Matrix->CKTkluMODE)
      {
@@ -1192,7 +1203,7 @@
          }
      } else {
          spSolveTransposed (Matrix->SPmatrix, RHS, RHS, iRHS, iRHS) ;
-@@ -931,19 +1371,43 @@
+@@ -931,19 +1381,43 @@
  
      if (Matrix->CKTkluMODE)
      {
@@ -1247,13 +1258,25 @@
          }
      } else {
          spSolve (Matrix->SPmatrix, RHS, RHS, iRHS, iRHS) ;
-@@ -969,12 +1433,22 @@
+@@ -969,12 +1443,34 @@
            return ;
          }
  
 -        for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixN ; i++) {
 -            if (Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld [i + 1] != 0) {
 -                Matrix->SMPkluMatrix->KLUmatrixIntermediate [i] = RHS [Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld [i + 1]] ;
++#ifdef NGSPICE_CUDSS
++        if (Matrix->SMPkluMatrix->CUDSSctx != NULL &&
++            Matrix->SMPkluMatrix->CUDSS_t1_ident_map &&
++            ngspice_cudss_t1_enabled () &&
++            cudss_klu_rhs_is_pinned (Matrix->SMPkluMatrix, RHS)) {
++            RHS [0] = 0.0 ;
++            ret = cudss_klu_solve_ex (Matrix->SMPkluMatrix, RHS + 1) ;
++            RHS [0] = 0.0 ;
++            return ;
++        }
++#endif
++
 +        if (Matrix->SMPkluMatrix->CUDSS_t1_ident_map && ngspice_cudss_t1_enabled ()) {
 +            memcpy (Matrix->SMPkluMatrix->KLUmatrixIntermediate, RHS + 1,
 +                    (size_t) Matrix->SMPkluMatrix->KLUmatrixN * sizeof (double)) ;
@@ -1267,13 +1290,13 @@
  
 +#ifdef NGSPICE_CUDSS
 +        if (Matrix->SMPkluMatrix->CUDSSctx != NULL) {
-+            ret = cudss_klu_solve (Matrix->SMPkluMatrix, RHS) ;
++            ret = cudss_klu_solve_ex (Matrix->SMPkluMatrix, Matrix->SMPkluMatrix->KLUmatrixIntermediate) ;
 +        } else
 +#endif
          ret = klu_solve (Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumeric, (int)Matrix->SMPkluMatrix->KLUmatrixN, 1,
                           Matrix->SMPkluMatrix->KLUmatrixIntermediate, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
  
-@@ -1003,13 +1477,19 @@
+@@ -1003,13 +1499,19 @@
              }
          }
  
@@ -1299,7 +1322,7 @@
              }
          }
      } else {
-@@ -1090,8 +1570,9 @@
+@@ -1090,8 +1592,9 @@
      int Error ;
  
      if (Matrix->CKTkluMODE) {
@@ -1311,7 +1334,7 @@
          Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ = 0 ;
          Matrix->SMPkluMatrix->KLUmatrixLinkedListCOO = NULL ;
  
-@@ -1111,6 +1592,41 @@
+@@ -1111,6 +1614,41 @@
  //        Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingOldToNew = NULL ;
          Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld = NULL ;
          Matrix->SMPkluMatrix->KLUmatrixDiag = NULL ;
@@ -1353,7 +1376,7 @@
  
          /* Initialize the KLU Common Data Structure */
          klu_defaults (Matrix->SMPkluMatrix->KLUmatrixCommon) ;
-@@ -1135,8 +1651,9 @@
+@@ -1135,8 +1673,9 @@
      unsigned int i ;
  
      if (Matrix->CKTkluMODE) {
@@ -1365,7 +1388,7 @@
  
          /* Initialize the KLU Matrix Internal Pointers */
          Matrix->SMPkluMatrix->KLUmatrixCommon = (klu_common *) malloc (sizeof (klu_common)) ; ;
-@@ -1156,6 +1673,41 @@
+@@ -1156,6 +1695,41 @@
          Matrix->SMPkluMatrix->KLUmatrixValueComplexCOOforCIDER = NULL ;
  
          Matrix->SMPkluMatrix->KLUmatrixDiag = NULL ;
@@ -1407,7 +1430,7 @@
  
          /* Initialize the KLU Common Data Structure */
          klu_defaults (Matrix->SMPkluMatrix->KLUmatrixCommon) ;
-@@ -1190,6 +1742,26 @@
+@@ -1190,6 +1764,26 @@
  {
      if (Matrix->CKTkluMODE)
      {
@@ -1434,7 +1457,7 @@
          klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
          klu_free_symbolic (&(Matrix->SMPkluMatrix->KLUmatrixSymbolic), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
          free (Matrix->SMPkluMatrix->KLUmatrixAp) ;
-@@ -1226,6 +1798,26 @@
+@@ -1226,6 +1820,26 @@
  {
      if (Matrix->CKTkluMODE)
      {
@@ -1461,7 +1484,7 @@
          klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
          klu_free_symbolic (&(Matrix->SMPkluMatrix->KLUmatrixSymbolic), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
          free (Matrix->SMPkluMatrix->KLUmatrixAp) ;
-@@ -1269,6 +1861,16 @@
+@@ -1269,6 +1883,16 @@
            return 0 ;
          }
  
@@ -2208,7 +2231,7 @@
  
  #ifdef XSPICE
  #include "ngspice/enh.h"
-@@ -27,6 +72,36 @@
+@@ -27,6 +72,37 @@
  
  static int ZeroNoncurRow(SMPmatrix *matrix, CKTnode *nodes, int rownum);
  
@@ -2232,6 +2255,7 @@
 +extern void  cudss_klu_t1_mos_gather_finish(void *storage_buf);
 +extern int   cudss_klu_t1_mos_gather_flags(KLUmatrix *km, int *has_b4v5, int *has_b4);
 +extern void  cudss_klu_t1_preassemble_linear(KLUmatrix *km, double ag0);
++extern void  cudss_klu_t1_register_rhs(KLUmatrix *km, double *rhs0, double *rhs1, int len);
 +#ifdef USE_OMP
 +extern int   BSIM4v5_t1_load_omp_only(GENmodel *inModel, CKTcircuit *ckt);
 +extern int   BSIM4v5_simd8_load_and_gather(GENmodel *inModel, CKTcircuit *ckt,
@@ -2245,7 +2269,7 @@
  // #define PER_DEVICE_STATS
  int
  CKTload(CKTcircuit *ckt)
-@@ -59,16 +134,324 @@
+@@ -59,16 +135,328 @@
  
      startTime = SPfrontEnd->IFseconds();
      size = SMPmatSize(ckt->CKTmatrix);
@@ -2398,6 +2422,10 @@
 +            int prof = cktload_prof_active();
 +            double tp0 = prof ? cktload_wall_s() : 0.0;
 +            if (prof) cktload_prof_t1_calls++;
++            /* O(1) pointer check: keep CKTrhs/CKTrhsOld pinned only during DCtran (re-pins on resume) */
++            if (km->CUDSS_in_dctran && km->CUDSS_t1_ident_map && ckt->CKTrhs && ckt->CKTrhsOld) {
++                cudss_klu_t1_register_rhs(km, ckt->CKTrhs, ckt->CKTrhsOld, size + 1);
++            }
 +            int use_gpucap = 0;
 +            int b4v5_gid = -1, b4_gid = -1;
 +            int use_mos_gather = cudss_klu_t1_mos_gather_flags(km, &b4v5_gid, &b4_gid);
@@ -2491,7 +2519,7 @@
 +            if (fuse_b4v5_gather) {
 +#ifdef USE_OMP
 +                double tg0 = prof ? cktload_wall_s() : 0.0;
-+                double gbuf[16];
++                double gbuf[24];
 +                int is_pred = (ckt->CKTmode & MODEINITPRED) ? 1 : 0;
 +                int gprep = cudss_klu_t1_mos_gather_prepare(km, ckt->CKTrhs, ckt->CKTrhsOld,
 +                                                            ckt->CKTag[0], is_pred, gbuf, sizeof(gbuf));
@@ -2570,7 +2598,7 @@
  #ifdef PER_DEVICE_STATS
              td0 = SPfrontEnd->IFseconds();
  #endif
-@@ -77,6 +460,11 @@
+@@ -77,6 +465,11 @@
              ckt->CKTstat->devTimes[i] += SPfrontEnd->IFseconds() - td0;
              ckt->CKTstat->devCounts[i]++;
  #endif
@@ -2584,7 +2612,7 @@
  #ifdef STEPDEBUG
 --- a/src/spicelib/analysis/cktsetup.c
 +++ b/src/spicelib/analysis/cktsetup.c
-@@ -25,6 +25,101 @@
+@@ -25,6 +25,103 @@
  #include "ngspice/cpextern.h"
  #endif
  
@@ -2606,11 +2634,13 @@
 +}
 +
 +/*
-+ * Accuracy/speed preset for ngspice-cuda (v0.6+):
-+ *   0 = conservative (stock LTE, exact Newton per iteration, partial pivoting)
-+ *   1 = moderate     [default on GPU] (SMART_LTE LTE_BAND=1.50, GEAR_PRED=1, CHORD=2, partial pivoting)
-+ *   2 = liberal      (SMART_LTE LTE_BAND=1.60, GEAR_PRED=1, looser CHORD=2, PIVOT_NONE w/ auto-fallback)
-+ * Explicit individual env vars (NGSPICE_CUDSS_SMART_LTE, _GEAR_PRED, _CHORD, _PIVOT_TYPE, ...)
++ * Accuracy/speed preset for ngspice-cuda (v0.8+):
++ *   0 = conservative (stock LTE, exact Newton per iteration via L2-W/L2-K rtol=0.01, PIVOT_AUTO)
++ *   1 = moderate     [default on GPU] (SMART_LTE LTE_BAND=1.50, GEAR_PRED=1, CHORD=2 + L2-W/L2-K,
++ *                     PIVOT_NONE + MULTIBLOCK w/ automatic PIVOT_AUTO recovery latch)
++ *   2 = liberal      (SMART_LTE LTE_BAND=1.60, GEAR_PRED=1, looser CHORD=2 + L2-W/L2-K,
++ *                     PIVOT_NONE + MULTIBLOCK w/ automatic PIVOT_AUTO recovery latch)
++ * Explicit individual env vars (NGSPICE_CUDSS_SMART_LTE, _GEAR_PRED, _CHORD, _WOODBURY, _PIVOT_TYPE, ...)
 + * always override the preset. When NGSPICE_CUDSS=0, non-CUDA build, or N < MIN_N, GPU presets
 + * automatically stay inactive so CPU KLU / SPARSE 1.3 remain 100% stock ngspice-47.
 + */
@@ -2686,7 +2716,7 @@
  #define CKALLOC(var,size,type) \
      if(size && ((var = TMALLOC(type, size)) == NULL)){\
              return(E_NOMEM);\
-@@ -78,6 +173,8 @@
+@@ -78,6 +175,8 @@
      if (ckt->CKTisSetup)
          return E_NOCHANGE;
  
@@ -2695,7 +2725,7 @@
      error = NIinit(ckt);
      if (error) 
          return(error);
-@@ -110,11 +207,26 @@
+@@ -110,11 +209,26 @@
  
      for (i=0;i<DEVmaxnum;i++) {
          if ( DEVices[i] && DEVices[i]->DEVsetup && ckt->CKThead[i] ) {
@@ -2722,7 +2752,7 @@
  
  #ifdef XSPICE
    /* gtri - begin - Setup for adding rshunt option resistors */
-@@ -137,6 +249,10 @@
+@@ -137,6 +251,10 @@
          ckt->enh->rshunt_data.num_nodes = num_nodes;
  
          /* Get/create matrix diagonal entry following what RESsetup does */
@@ -2733,7 +2763,7 @@
          for(i = 0, node = ckt->CKTnodes; node; node = node->next) {
              if((node->type == SP_VOLTAGE) && (node->number != 0)) {
                  ckt->enh->rshunt_data.diag[i] =
-@@ -144,6 +260,10 @@
+@@ -144,6 +262,10 @@
                  i++;
              }
          }
@@ -2744,7 +2774,7 @@
      }
  
      /* gtri - end - Setup for adding rshunt option resistors */
-@@ -245,6 +365,8 @@
+@@ -245,6 +367,8 @@
      ckt->prev_CKTlastNode = NULL;
  
      ckt->CKTisSetup = 0;
@@ -2925,24 +2955,28 @@
  
          INIT_STATS();
          if(ckt->CKTminBreak == 0)
-@@ -400,6 +437,10 @@
+@@ -400,6 +437,12 @@
      /* XXX Error will cause single process to bail. */
      if(error)  {
          UPDATE_STATS(DOING_TRAN);
 +#ifdef KLU
-+        if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix)
++        if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix) {
 +            ckt->CKTmatrix->SMPkluMatrix->CUDSS_in_dctran = 0;
++            cudss_klu_t1_register_rhs(ckt->CKTmatrix->SMPkluMatrix, NULL, NULL, 0);
++        }
 +#endif
          return(error);
      }
  
-@@ -450,11 +491,19 @@
+@@ -450,11 +493,23 @@
  
          /* Final return from tran upon success */
          ckt->CKTag[0] = ckt->CKTag[1] = 0.;
 +#ifdef KLU
-+        if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix)
++        if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix) {
 +            ckt->CKTmatrix->SMPkluMatrix->CUDSS_in_dctran = 0;
++            cudss_klu_t1_register_rhs(ckt->CKTmatrix->SMPkluMatrix, NULL, NULL, 0);
++        }
 +#endif
          return(OK);
      }
@@ -2950,13 +2984,15 @@
          /* user requested pause... */
          UPDATE_STATS(DOING_TRAN);
 +#ifdef KLU
-+        if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix)
++        if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix) {
 +            ckt->CKTmatrix->SMPkluMatrix->CUDSS_in_dctran = 0;
++            cudss_klu_t1_register_rhs(ckt->CKTmatrix->SMPkluMatrix, NULL, NULL, 0);
++        }
 +#endif
          return(E_PAUSE);
      }
  resume:
-@@ -481,8 +530,14 @@
+@@ -481,8 +536,14 @@
  
  #ifdef XSPICE
      /* Cut integration order if first timepoint after breakpoint */
@@ -2972,7 +3008,7 @@
  #endif
  
      /* Are we at a breakpoint, or indistinguishably close? */
-@@ -492,6 +547,12 @@
+@@ -492,6 +553,12 @@
             and limit timestep to .1 times minimum of time to next breakpoint,
             and previous timestep. */
          ckt->CKTorder = 1;
@@ -2985,7 +3021,7 @@
  #ifdef STEPDEBUG
          if( (ckt->CKTdelta > .1*ckt->CKTsaveDelta) ||
              (ckt->CKTdelta > .1*(ckt->CKTbreaks[1] - ckt->CKTbreaks[0])) ) {
-@@ -663,9 +724,48 @@
+@@ -663,9 +730,48 @@
          ckt->CKTstates[i+1] = ckt->CKTstates[i];
      }
      ckt->CKTstates[0] = temp;
@@ -3034,7 +3070,7 @@
  #if defined SHARED_MODULE
          redostep = 1;
  #endif
-@@ -681,9 +781,103 @@
+@@ -681,9 +787,103 @@
          ckt->CKTtime += ckt->CKTdelta;
          ckt->CKTdeltaOld[0]=ckt->CKTdelta;
          NIcomCof(ckt);
@@ -3139,7 +3175,7 @@
          save_mode = ckt->CKTmode;
          save_order = ckt->CKTorder;
  #ifdef XSPICE
-@@ -708,6 +902,25 @@
+@@ -708,6 +908,25 @@
          /* Central solver step */
          converged = NIiter(ckt,ckt->CKTtranMaxIter);
  
@@ -3165,7 +3201,7 @@
          ckt->CKTstat->STATtimePts ++;
          ckt->CKTmode = (ckt->CKTmode&MODEUIC)|MODETRAN | MODEINITPRED;
          if(firsttime && ckt->CKTstate1 && ckt->CKTstate2 && ckt->CKTstate3) {
-@@ -715,9 +928,21 @@
+@@ -715,9 +934,23 @@
                     (size_t) ckt->CKTnumStates * sizeof(double));
              memcpy(ckt->CKTstate3, ckt->CKTstate1,
                     (size_t) ckt->CKTnumStates * sizeof(double));
@@ -3181,50 +3217,58 @@
          /* txl, cpl addition */
          if (converged == 1111) {
 +#ifdef KLU
-+                if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix)
++                if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix) {
 +                    ckt->CKTmatrix->SMPkluMatrix->CUDSS_in_dctran = 0;
++                    cudss_klu_t1_register_rhs(ckt->CKTmatrix->SMPkluMatrix, NULL, NULL, 0);
++                }
 +#endif
                  return(converged);
          }
  
-@@ -774,8 +999,13 @@
+@@ -774,8 +1007,15 @@
                      ckt->CKTmode = save_mode;
                      ckt->CKTorder = save_order;
                      error = CKTsenDCtran (ckt);
 -                    if (error)
 +                    if (error) {
 +#ifdef KLU
-+                        if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix)
++                        if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix) {
 +                            ckt->CKTmatrix->SMPkluMatrix->CUDSS_in_dctran = 0;
++                            cudss_klu_t1_register_rhs(ckt->CKTmatrix->SMPkluMatrix, NULL, NULL, 0);
++                        }
 +#endif
                          return(error);
 +                    }
  
                      ckt->CKTmode = save1;
                      ckt->CKTorder = save2;
-@@ -796,6 +1026,10 @@
+@@ -796,6 +1036,12 @@
              error = CKTtrunc(ckt,&newdelta);
              if(error) {
                  UPDATE_STATS(DOING_TRAN);
 +#ifdef KLU
-+                if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix)
++                if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix) {
 +                    ckt->CKTmatrix->SMPkluMatrix->CUDSS_in_dctran = 0;
++                    cudss_klu_t1_register_rhs(ckt->CKTmatrix->SMPkluMatrix, NULL, NULL, 0);
++                }
 +#endif
                  return(error);
              }
              if (newdelta > .9 * ckt->CKTdelta) {
-@@ -825,6 +1059,10 @@
+@@ -825,6 +1071,12 @@
                      error = CKTtrunc(ckt, &newdelta);
                      if (error) {
                          UPDATE_STATS(DOING_TRAN);
 +#ifdef KLU
-+                        if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix)
++                        if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix) {
 +                            ckt->CKTmatrix->SMPkluMatrix->CUDSS_in_dctran = 0;
++                            cudss_klu_t1_register_rhs(ckt->CKTmatrix->SMPkluMatrix, NULL, NULL, 0);
++                        }
 +#endif
                          return(error);
                      }
                      if (newdelta <= 1.05 * ckt->CKTdelta) {
-@@ -832,7 +1070,27 @@
+@@ -832,7 +1084,27 @@
                      }
                  }
                  /* time point OK  - 630 */
@@ -3253,22 +3297,24 @@
  
  #ifdef NDEV
                  if (!ft_norefprint) {
-@@ -861,8 +1119,13 @@
+@@ -861,8 +1133,15 @@
                      ckt->CKTmode = save_mode;
                      ckt->CKTorder = save_order;
                      error = CKTsenDCtran(ckt);
 -                    if (error)
 +                    if (error) {
 +#ifdef KLU
-+                        if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix)
++                        if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix) {
 +                            ckt->CKTmatrix->SMPkluMatrix->CUDSS_in_dctran = 0;
++                            cudss_klu_t1_register_rhs(ckt->CKTmatrix->SMPkluMatrix, NULL, NULL, 0);
++                        }
 +#endif
                          return (error);
 +                    }
  
                      ckt->CKTmode = save1;
                      ckt->CKTorder = save2;
-@@ -886,7 +1149,12 @@
+@@ -886,7 +1165,12 @@
  #else
                  redostep = 1;
  #endif
@@ -3282,13 +3328,15 @@
  #ifdef STEPDEBUG
                  (void)printf(
                      "delta set to truncation error result: point rejected\n");
-@@ -910,6 +1178,10 @@
+@@ -910,6 +1194,12 @@
                  UPDATE_STATS(0);
                  ckt->CKTag[0] = ckt->CKTag[1] = 0.;
                  /* return upon convergence failure */
 +#ifdef KLU
-+                if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix)
++                if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix) {
 +                    ckt->CKTmatrix->SMPkluMatrix->CUDSS_in_dctran = 0;
++                    cudss_klu_t1_register_rhs(ckt->CKTmatrix->SMPkluMatrix, NULL, NULL, 0);
++                }
 +#endif
                  return(E_TIMESTEP);
              }

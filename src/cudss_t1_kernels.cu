@@ -455,6 +455,12 @@ __global__ void k_chord_res_stage1(
     int check_conv,
     int n,
     const double * __restrict__ d_p_dx,
+    const short * __restrict__ d_w_row_slot,
+    const double * __restrict__ d_w_val,
+    double bad_thresh,
+    int * __restrict__ d_res_bad_rows,
+    int * __restrict__ d_res_bad_cnt,
+    int max_bad_rows,
     double * __restrict__ d_v0,
     double * __restrict__ d_tol,
     double * __restrict__ d_block_res,
@@ -475,6 +481,7 @@ __global__ void k_chord_res_stage1(
     const double rel_scale = 0.5 * reltol;
     const double abs_ag0   = fabs(ag0_cur);
     const int write_v0     = (d_v0 != NULL && d_tol != NULL);
+    const int track_bad    = (d_res_bad_rows != NULL && d_res_bad_cnt != NULL && max_bad_rows > 0 && bad_thresh > 0.0);
 
     for (int row = idx; row < n; row += stride) {
         double xv = d_x[row];
@@ -501,8 +508,12 @@ __global__ void k_chord_res_stage1(
         /* Cap voltage excursion in i_scale so a blown Chord spike cannot inflate tol */
         double xv_cap = fmin(fabs(xv), fmax(2.0 * fabs(xp), 5.0));
 
-        /* Exact residual: b_tot - A_cur*x = -P*(x - x_1) + (A_fac - A_cur)*(x - x_prev) */
+        /* Exact residual: b_tot - A_cur*x = -P*(x - x_1) + E_R*w + (A_fac - A_cur)*(x - x_prev) */
         double r = (d_p_dx != NULL) ? -d_p_dx[row] : 0.0;
+        int w_slot = (d_w_row_slot != NULL) ? (int) d_w_row_slot[row] : -1;
+        if (w_slot >= 0 && d_w_val != NULL) {
+            r += d_w_val[w_slot];
+        }
         double i_scale = 0.0;
         double ac_rowsum = 0.0;
         int p0 = d_nl_csr_row[row];
@@ -568,6 +579,12 @@ __global__ void k_chord_res_stage1(
             sr = 0.0;
         }
         if (nres > max_nres) max_nres = nres;
+        if (track_bad && nres > bad_thresh && w_slot < 0) {
+            int pos = atomicAdd(d_res_bad_cnt, 1);
+            if (pos < max_bad_rows) {
+                d_res_bad_rows[pos] = row;
+            }
+        }
         if (write_v0) {
             d_tol[row] = tol;
             d_v0[row]  = sr;
@@ -616,6 +633,8 @@ __global__ void k_chord_res_stage2(
     const double * __restrict__ d_block_dv,
     const double * __restrict__ d_block_nc,
     const double * __restrict__ d_block_b2,
+    const int * __restrict__ d_w_singular,
+    int * __restrict__ d_res_bad_cnt,
     int n_blocks,
     double * __restrict__ d_out_stats)
 {
@@ -649,12 +668,353 @@ __global__ void k_chord_res_stage2(
         vn = warp_max_f64(vn);
         if (d_block_b2) vb = warp_sum_f64(vb);
         if (lane == 0) {
+            if (d_w_singular != NULL && *d_w_singular != 0) {
+                vr = 1.0e100;
+            }
             d_out_stats[0] = vr;
             d_out_stats[1] = vd;
             d_out_stats[2] = vn;
             d_out_stats[3] = vb;
+            if (d_res_bad_cnt != NULL) {
+                d_out_stats[4] = (double) (*d_res_bad_cnt);
+                *d_res_bad_cnt = 0;
+            } else {
+                d_out_stats[4] = 0.0;
+            }
         }
     }
+}
+
+/* =========================================================================
+ * Tier L2-W: Cached Incremental Partial-Row Sherman-Morrison-Woodbury Kernels
+ *   P_tilde = P + E_R C_R, with Y = P^{-1} E_R cached in VRAM across NR iters
+ *   & timesteps. Cancellation-free full-shift Chord Woodbury identity:
+ *     x_1 = P^{-1} b_chord,  M = I_r + C_R Y,  u = C_R (x_1 - x_prev),
+ *     M w = u (1-CTA equilibrated GEPP + 1-step FP64 IR),  x = x_1 - Y w.
+ * ========================================================================= */
+
+__global__ void k_woodbury_clear_slots(
+    int n,
+    int r_old,
+    const int * __restrict__ d_bank_rows,
+    short * __restrict__ d_row_slot)
+{
+    int t = threadIdx.x;
+    if (t < r_old) {
+        int r = d_bank_rows[t];
+        if (r >= 0 && r < n) d_row_slot[r] = (short) -1;
+    }
+}
+
+__global__ void k_woodbury_register_rows(
+    int r_old,
+    int k_new,
+    const int * __restrict__ d_new_rows,
+    int * __restrict__ d_bank_rows,
+    short * __restrict__ d_row_slot)
+{
+    int t = threadIdx.x;
+    if (t < k_new) {
+        int r = d_new_rows[t];
+        int slot = r_old + t;
+        d_bank_rows[slot] = r;
+        d_row_slot[r] = (short) slot;
+    }
+}
+
+__global__ void k_woodbury_fill_mrhs_B(
+    int n,
+    int k_new,
+    int B,
+    const int * __restrict__ d_new_rows,
+    const double * __restrict__ d_b_chord,
+    double * __restrict__ d_B_mrhs)
+{
+    __shared__ int s_nr[64];
+    if (threadIdx.x < k_new && threadIdx.x < 64) {
+        s_nr[threadIdx.x] = d_new_rows[threadIdx.x];
+    }
+    __syncthreads();
+
+    int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= n) return;
+
+    for (int c = 0; c < k_new; ++c) {
+        d_B_mrhs[(size_t) c * (size_t) n + (size_t) row] = (row == s_nr[c]) ? 1.0 : 0.0;
+    }
+    int c_start = k_new;
+    if (d_b_chord != NULL) {
+        d_B_mrhs[(size_t) k_new * (size_t) n + (size_t) row] = d_b_chord[row];
+        c_start = k_new + 1;
+    }
+    for (int c = c_start; c < B; ++c) {
+        d_B_mrhs[(size_t) c * (size_t) n + (size_t) row] = 0.0;
+    }
+}
+
+/* 1 block per active row k in [0, r), 128 threads: j < r computes M[k, j], j == r computes u[k] */
+__global__ void k_woodbury_build_M_and_u(
+    int n,
+    int r,
+    const int * __restrict__ d_bank_rows,
+    const int * __restrict__ d_nl_csr_row,
+    const int * __restrict__ d_nl_csr_col,
+    const int * __restrict__ d_nl_csr_nlk,
+    const double * __restrict__ d_Ax_NL_fac,
+    const double * __restrict__ d_Ax_NL_cur,
+    const int * __restrict__ d_Ap,
+    const int * __restrict__ d_Ai,
+    const double * __restrict__ d_Ax_Clin,
+    double dag0_cur_minus_fac,
+    const double * __restrict__ d_Y,
+    const double * __restrict__ d_x1,
+    const double * __restrict__ d_x_prev,
+    double * __restrict__ d_M,
+    double * __restrict__ d_u)
+{
+    int k = (int) blockIdx.x;
+    int j = (int) threadIdx.x;
+    if (k >= r || j > r) return;
+
+    int row = d_bank_rows[k];
+    double acc = (j == k) ? 1.0 : 0.0;
+    const double * __restrict__ ycol = (j < r) ? (d_Y + (size_t) j * (size_t) n) : NULL;
+
+    int p0 = d_nl_csr_row[row];
+    int p1 = d_nl_csr_row[row + 1];
+    for (int p = p0; p < p1; ++p) {
+        int nlk = d_nl_csr_nlk[p];
+        double da = d_Ax_NL_cur[nlk] - d_Ax_NL_fac[nlk]; /* POSITIVE +(A_cur - A_fac) */
+        if (da != 0.0) {
+            int col = d_nl_csr_col[p];
+            if (j < r) {
+                acc += da * ycol[col];
+            } else {
+                acc += da * (d_x1[col] - d_x_prev[col]);
+            }
+        }
+    }
+
+    if (dag0_cur_minus_fac != 0.0) {
+        int c0 = d_Ap[row];
+        int c1 = d_Ap[row + 1];
+        double csum = 0.0;
+        for (int p = c0; p < c1; ++p) {
+            double c = d_Ax_Clin[p];
+            if (c != 0.0) {
+                int col = d_Ai[p];
+                if (j < r) {
+                    csum += c * ycol[col];
+                } else {
+                    csum += c * (d_x1[col] - d_x_prev[col]);
+                }
+            }
+        }
+        acc += dag0_cur_minus_fac * csum;
+    }
+
+    if (j < r) {
+        d_M[k * 64 + j] = acc;
+    } else {
+        d_u[k] = acc;
+    }
+}
+
+/* 1-CTA (64 threads) Two-Sided Power-of-2 Equilibrated GEPP + 1-Step FP64 Iterative Refinement */
+__global__ void k_woodbury_lu_solve(
+    int r,
+    const double * __restrict__ d_M,
+    const double * __restrict__ d_u,
+    double * __restrict__ d_w_val,
+    int * __restrict__ d_w_singular)
+{
+    __shared__ double s_LU[64][65];
+    __shared__ double s_sR[64];
+    __shared__ double s_sC[64];
+    __shared__ double s_u[64];
+    __shared__ double s_w[64];
+    __shared__ double s_y[64];
+    __shared__ int    s_piv[64];
+    __shared__ int    s_err;
+
+    int tid = (int) threadIdx.x;
+    if (tid == 0) s_err = 0;
+    __syncthreads();
+
+    /* Step 1: Row equilibration sR[i] = 2^{-e_i} (zero mantissa rounding!) */
+    if (tid < r) {
+        double rmax = 0.0;
+        for (int j = 0; j < r; ++j) {
+            double v = d_M[tid * 64 + j];
+            if (!isfinite(v)) { atomicExch(&s_err, 1); v = 0.0; }
+            rmax = fmax(rmax, fabs(v));
+        }
+        double sr = 1.0;
+        if (rmax > 1.0e-300 && isfinite(rmax)) {
+            int er = 0;
+            frexp(rmax, &er);
+            int shift = -er;
+            if (shift > 1000) shift = 1000;
+            if (shift < -1000) shift = -1000;
+            sr = ldexp(1.0, shift);
+        } else {
+            atomicExch(&s_err, 1);
+        }
+        s_sR[tid] = sr;
+        double uv = d_u[tid];
+        if (!isfinite(uv)) { atomicExch(&s_err, 1); uv = 0.0; }
+        s_u[tid] = uv;
+        for (int j = 0; j < r; ++j) {
+            s_LU[tid][j] = sr * d_M[tid * 64 + j];
+        }
+    }
+    __syncthreads();
+
+    /* Step 2: Column equilibration sC[j] = 2^{-e_j} */
+    if (!s_err && tid < r) {
+        double cmax = 0.0;
+        for (int i = 0; i < r; ++i) {
+            cmax = fmax(cmax, fabs(s_LU[i][tid]));
+        }
+        double sc = 1.0;
+        if (cmax > 1.0e-300 && isfinite(cmax)) {
+            int ec = 0;
+            frexp(cmax, &ec);
+            int shift = -ec;
+            if (shift > 1000) shift = 1000;
+            if (shift < -1000) shift = -1000;
+            sc = ldexp(1.0, shift);
+        } else {
+            atomicExch(&s_err, 1);
+        }
+        s_sC[tid] = sc;
+        for (int i = 0; i < r; ++i) {
+            s_LU[i][tid] *= sc;
+        }
+    }
+    __syncthreads();
+
+    /* Step 3: Gaussian Elimination with Partial Pivoting (GEPP) on equilibrated M_hat */
+    for (int k = 0; k < r; ++k) {
+        if (s_err) break;
+        if (tid == 0) {
+            int piv = k;
+            double pmax = fabs(s_LU[k][k]);
+            for (int i = k + 1; i < r; ++i) {
+                double av = fabs(s_LU[i][k]);
+                if (av > pmax) { pmax = av; piv = i; }
+            }
+            if (!isfinite(pmax) || pmax <= 1.0e-13) {
+                s_err = 1;
+            }
+            s_piv[k] = piv;
+        }
+        __syncthreads();
+        if (s_err) break;
+
+        int piv = s_piv[k];
+        if (piv != k && tid < r) {
+            double tmp = s_LU[k][tid];
+            s_LU[k][tid] = s_LU[piv][tid];
+            s_LU[piv][tid] = tmp;
+        }
+        __syncthreads();
+
+        if (tid > k && tid < r) {
+            double mult = s_LU[tid][k] / s_LU[k][k];
+            s_LU[tid][k] = mult;
+            for (int j = k + 1; j < r; ++j) {
+                s_LU[tid][j] -= mult * s_LU[k][j];
+            }
+        }
+        __syncthreads();
+    }
+
+    /* Step 4: Forward/Back Solve on thread 0 + 1-Step FP64 Iterative Refinement */
+    if (!s_err) {
+        if (tid == 0) {
+            for (int i = 0; i < r; ++i) s_y[i] = s_sR[i] * s_u[i];
+            for (int k = 0; k < r; ++k) {
+                int piv = s_piv[k];
+                if (piv != k) { double tmp = s_y[k]; s_y[k] = s_y[piv]; s_y[piv] = tmp; }
+                double yk = s_y[k];
+                for (int i = k + 1; i < r; ++i) s_y[i] -= s_LU[i][k] * yk;
+            }
+            for (int i = r - 1; i >= 0; --i) {
+                double sum = s_y[i];
+                for (int j = i + 1; j < r; ++j) sum -= s_LU[i][j] * s_y[j];
+                s_y[i] = sum / s_LU[i][i];
+            }
+            for (int j = 0; j < r; ++j) {
+                double wv = s_sC[j] * s_y[j];
+                if (!isfinite(wv)) s_err = 1;
+                s_w[j] = wv;
+            }
+        }
+        __syncthreads();
+
+        /* 1-Step FP64 Iterative Refinement against unscaled d_M & s_u */
+        if (!s_err) {
+            if (tid < r) {
+                double res = s_u[tid];
+                for (int j = 0; j < r; ++j) res -= d_M[tid * 64 + j] * s_w[j];
+                s_y[tid] = s_sR[tid] * res;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                for (int k = 0; k < r; ++k) {
+                    int piv = s_piv[k];
+                    if (piv != k) { double tmp = s_y[k]; s_y[k] = s_y[piv]; s_y[piv] = tmp; }
+                    double yk = s_y[k];
+                    for (int i = k + 1; i < r; ++i) s_y[i] -= s_LU[i][k] * yk;
+                }
+                for (int i = r - 1; i >= 0; --i) {
+                    double sum = s_y[i];
+                    for (int j = i + 1; j < r; ++j) sum -= s_LU[i][j] * s_y[j];
+                    s_y[i] = sum / s_LU[i][i];
+                }
+                for (int j = 0; j < r; ++j) {
+                    double wv = s_w[j] + s_sC[j] * s_y[j];
+                    if (!isfinite(wv)) s_err = 1;
+                    s_w[j] = wv;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid < r) {
+        d_w_val[tid] = s_err ? 0.0 : s_w[tid];
+    }
+    if (tid == 0) {
+        *d_w_singular = s_err ? 1 : 0;
+    }
+}
+
+__global__ void k_woodbury_update_x(
+    int n,
+    int r,
+    const double * __restrict__ d_x1,
+    const double * __restrict__ d_Y,
+    const double * __restrict__ d_w_val,
+    const int * __restrict__ d_w_singular,
+    double * __restrict__ d_x_out)
+{
+    __shared__ double s_w[64];
+    __shared__ int s_sing;
+    if (threadIdx.x == 0) s_sing = (d_w_singular != NULL) ? *d_w_singular : 0;
+    if (threadIdx.x < r && threadIdx.x < 64) s_w[threadIdx.x] = d_w_val[threadIdx.x];
+    __syncthreads();
+
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double xv = d_x1[i];
+    if (!s_sing) {
+        for (int k = 0; k < r; ++k) {
+            xv -= s_w[k] * d_Y[(size_t) k * (size_t) n + (size_t) i];
+        }
+    }
+    d_x_out[i] = xv;
 }
 
 /* =========================================================================
@@ -1244,6 +1604,13 @@ int cudss_t1_chord_res_infnorm_gpu(
     int check_conv,
     int n,
     const double *d_p_dx,
+    const short *d_w_row_slot,
+    const double *d_w_val,
+    const int *d_w_singular,
+    double bad_thresh,
+    int *d_res_bad_rows,
+    int *d_res_bad_cnt,
+    int max_bad_rows,
     double *d_v0,
     double *d_tol,
     double *d_block_res,
@@ -1264,10 +1631,82 @@ int cudss_t1_chord_res_infnorm_gpu(
         d_Ax_NL_fac, d_Ax_NL_cur, d_x, d_x_prev,
         d_Ap, d_Ai, d_Ax_Clin, d_is_volt,
         dag0, ag0_cur, abstol, reltol, vntol, check_conv, n,
-        d_p_dx, d_v0, d_tol,
+        d_p_dx, d_w_row_slot, d_w_val, bad_thresh, d_res_bad_rows, d_res_bad_cnt, max_bad_rows,
+        d_v0, d_tol,
         d_block_res, d_block_dv, d_block_nc, (d_v0 && d_tol) ? d_block_b2 : NULL);
     k_chord_res_stage2<<<1, 256, 0, stream>>>(
-        d_block_res, d_block_dv, d_block_nc, (d_v0 && d_tol) ? d_block_b2 : NULL, grid, d_out_stats);
+        d_block_res, d_block_dv, d_block_nc, (d_v0 && d_tol) ? d_block_b2 : NULL,
+        d_w_singular, (d_res_bad_rows && d_res_bad_cnt && max_bad_rows > 0 && bad_thresh > 0.0) ? d_res_bad_cnt : NULL,
+        grid, d_out_stats);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 1;
+}
+
+int cudss_t1_woodbury_clear_slots_gpu(
+    int n,
+    int r_old,
+    const int *d_bank_rows,
+    short *d_row_slot,
+    cudaStream_t stream)
+{
+    if (n <= 0 || r_old <= 0) return 0;
+    if (r_old > 64) r_old = 64;
+    k_woodbury_clear_slots<<<1, 64, 0, stream>>>(n, r_old, d_bank_rows, d_row_slot);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 1;
+}
+
+int cudss_t1_woodbury_prepare_mrhs_gpu(
+    int n,
+    int r_old,
+    int k_new,
+    int B,
+    const int *d_new_rows,
+    int *d_bank_rows,
+    short *d_row_slot,
+    const double *d_b_chord,
+    double *d_B_mrhs,
+    cudaStream_t stream)
+{
+    if (n <= 0 || r_old < 0 || k_new <= 0 || k_new > 64 || r_old + k_new > 64 || B <= 0 || k_new > B)
+        return 1;
+    k_woodbury_register_rows<<<1, 64, 0, stream>>>(r_old, k_new, d_new_rows, d_bank_rows, d_row_slot);
+    const int block = 256;
+    int grid = (n + block - 1) / block;
+    k_woodbury_fill_mrhs_B<<<grid, block, 0, stream>>>(n, k_new, B, d_new_rows, d_b_chord, d_B_mrhs);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 1;
+}
+
+int cudss_t1_woodbury_apply_gpu(
+    int n,
+    int r,
+    const int *d_bank_rows,
+    const int *d_nl_csr_row,
+    const int *d_nl_csr_col,
+    const int *d_nl_csr_nlk,
+    const double *d_Ax_NL_fac,
+    const double *d_Ax_NL_cur,
+    const int *d_Ap,
+    const int *d_Ai,
+    const double *d_Ax_Clin,
+    double dag0_cur_minus_fac,
+    const double *d_Y,
+    const double *d_x1,
+    const double *d_x_prev,
+    double *d_M,
+    double *d_u,
+    double *d_w_val,
+    int *d_w_singular,
+    double *d_x_out,
+    cudaStream_t stream)
+{
+    if (n <= 0 || r <= 0 || r > 64) return 1;
+    k_woodbury_build_M_and_u<<<r, 128, 0, stream>>>(
+        n, r, d_bank_rows, d_nl_csr_row, d_nl_csr_col, d_nl_csr_nlk,
+        d_Ax_NL_fac, d_Ax_NL_cur, d_Ap, d_Ai, d_Ax_Clin, dag0_cur_minus_fac,
+        d_Y, d_x1, d_x_prev, d_M, d_u);
+    k_woodbury_lu_solve<<<1, 64, 0, stream>>>(r, d_M, d_u, d_w_val, d_w_singular);
+    const int block = 256;
+    int grid = (n + block - 1) / block;
+    k_woodbury_update_x<<<grid, block, 0, stream>>>(n, r, d_x1, d_Y, d_w_val, d_w_singular, d_x_out);
     return (cudaGetLastError() == cudaSuccess) ? 0 : 1;
 }
 
