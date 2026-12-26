@@ -12,7 +12,7 @@
 #   CUDA_HOME=/usr/local/cuda ./scripts/build_ngspice_cuda.sh
 #
 # Optional env vars:
-#   NGSPICE_VER=47|pre-master-48  Upstream version (default: 47; pre-master-48 needs autoconf >= 2.70, automake, libtool)
+#   NGSPICE_VER=47|pre-master-48  Upstream version (default: pre-master-48 on this branch; needs autoconf >= 2.70, automake, libtool, bison, flex)
 #   NGSPICE_GIT_REF=...           Git commit/branch when NGSPICE_VER=pre-master-48 (default: pinned tested SHA)
 #   USE_CUDA=1|0                  Enable CUDA cuDSS backend (default: 1; 0 builds stock CPU KLU CLI + libngspice.so)
 #   BUILD_CLI=1|0                 Build standalone CLI binary (default: 1)
@@ -24,7 +24,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-NGSPICE_VER="${NGSPICE_VER:-47}"
+NGSPICE_VER="${NGSPICE_VER:-pre-master-48}"
 NGSPICE_GIT_URL="${NGSPICE_GIT_URL:-https://github.com/ngspice/ngspice.git}"
 NGSPICE_GIT_REF="${NGSPICE_GIT_REF:-5314f2386530dcdff888e28e62dd18fd4892a9c0}"
 USE_CUDA="${USE_CUDA:-1}"

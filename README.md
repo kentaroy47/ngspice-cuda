@@ -6,15 +6,17 @@
 
 *Up to **380×** faster `.dc`, **363×** faster `.tran`, **82×** faster `DCop`, and **60×** faster `.ac`/`.noise`/`.sp` — zero netlist edits, IEEE-754 FP64, single GPU.*
 
-[![CI](https://github.com/kentaroy47/ngspice-cuda/actions/workflows/ci.yml/badge.svg)](https://github.com/kentaroy47/ngspice-cuda/actions/workflows/ci.yml)
+[![CI (pre-master-48)](https://github.com/kentaroy47/ngspice-cuda/actions/workflows/ci.yml/badge.svg?branch=pre-master-48)](https://github.com/kentaroy47/ngspice-cuda/actions/workflows/ci.yml?query=branch%3Apre-master-48)
 [![Release](https://img.shields.io/github/v/release/kentaroy47/ngspice-cuda)](https://github.com/kentaroy47/ngspice-cuda/releases)
-[![ngspice](https://img.shields.io/badge/ngspice-47%20%7C%20pre--master--48-blue)](#quick-start)
+[![ngspice](https://img.shields.io/badge/ngspice-pre--master--48%20(default)-blue)](#quick-start)
 [![CUDA](https://img.shields.io/badge/CUDA-FP64%20cuDSS-76B900)](https://developer.nvidia.com/cudss)
 [![License](https://img.shields.io/badge/License-BSD--3--Clause-lightgrey)](LICENSE)
 
 [Quick Start](#quick-start) • [Benchmarks](#benchmarks-at-a-glance) • [Python API (`pyngspice-cuda`)](#zero-parse-python-api-pyngspice-cuda-multi-gpu-ngspicecudapool--transient-noise-sweeps) • [Presets](#accuracy-presets-ngspice_cudss_preset) • [日本語概要](#japanese-summary)
 
 </div>
+
+> **Branch Note (`pre-master-48`)**: This branch defaults `scripts/build_ngspice_cuda.sh`, `Dockerfile`, and CI to upstream `ngspice` **`pre-master-48`** (pinned commit `5314f2386530`, requires `autoconf >= 2.70`, `automake`, `libtool`, `bison`, `flex`). For the stable `ngspice-47` release tarball default, use the [`main`](https://github.com/kentaroy47/ngspice-cuda/tree/main) branch (or pass `NGSPICE_VER=47`).
 
 <p align="center">
   <picture>

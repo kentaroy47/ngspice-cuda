@@ -24,7 +24,7 @@
 ARG CUDA_IMAGE=nvidia/cuda:12.6.3-devel-ubuntu24.04
 FROM ${CUDA_IMAGE} AS builder
 
-ARG NGSPICE_VER=47
+ARG NGSPICE_VER=pre-master-48
 ARG CUDA_ARCH=""
 ARG HOST_ARCH_FLAGS="-march=x86-64-v3"
 ARG JOBS=8

@@ -18,7 +18,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc g++ make patch curl tar bison flex python3 python3-numpy
+            gcc g++ make patch curl tar git autoconf automake libtool bison flex python3 python3-numpy
 
       - name: Build stock non-CUDA CLI + libngspice.so via build_ngspice_cuda.sh (USE_CUDA=0)
         run: |
@@ -40,8 +40,8 @@ jobs:
           for src in osdiload.c osditrunc.c osdisetup.c osdiinit.c osdinoise.c osdiparam.c; do
             gcc -O2 -Wall -Wextra -Werror -DHAVE_CONFIG_H \
               -Ici_build/noomp_inc -Ici_build/build_obj/src/include \
-              -Ici_build/ngspice-47/src/include -Ici_build/ngspice-47/src/osdi \
-              -c "ci_build/ngspice-47/src/osdi/$src" -o "ci_build/${src%.c}_noomp.o"
+              -Ici_build/ngspice-pre-master-48/src/include -Ici_build/ngspice-pre-master-48/src/osdi \
+              -c "ci_build/ngspice-pre-master-48/src/osdi/$src" -o "ci_build/${src%.c}_noomp.o"
           done
 
       - name: Run automated CLI verification suite (MODE=cpu)
@@ -82,7 +82,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc g++ make patch curl tar bison flex python3 python3-pip python3-venv binutils ca-certificates gnupg
+            gcc g++ make patch curl tar git autoconf automake libtool bison flex python3 python3-pip python3-venv binutils ca-certificates gnupg
           curl -fSLO --retry 5 --retry-delay 3 --retry-all-errors \
             https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
