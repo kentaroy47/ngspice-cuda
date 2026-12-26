@@ -310,6 +310,8 @@ if [ "$BUILD_SHARED" != "0" ]; then
 
   # Embed -fPIC CUDA/SIMD8 objects ONLY into libngspice.la (never into XSPICE .cm modules)
   # so libtool produces a clean self-contained libngspice.so with zero static-archive warnings.
+  # Append -Wl,--no-as-needed -Wl,-lstdc++ -Wl,--as-needed AFTER -Wl,*.o so Debian/Ubuntu
+  # libtool's --as-needed reordering cannot drop libstdc++.so.6 when C++ objects arrive via -Wl.
   SHARED_OBJ_LDFLAGS=""
   for obj in $CUDA_OBJS "$BUILD_ROOT/b4v5_simd8_shared.o"; do
     if [ -f "$obj" ]; then
@@ -317,7 +319,7 @@ if [ "$BUILD_SHARED" != "0" ]; then
     fi
   done
   if [ -n "$SHARED_OBJ_LDFLAGS" ]; then
-    printf '\nlibngspice_la_LDFLAGS += %s\n' "$SHARED_OBJ_LDFLAGS" >> "$BUILD_ROOT/build_shared/src/Makefile"
+    printf '\nlibngspice_la_LDFLAGS += %s -Wl,--no-as-needed -Wl,-lstdc++ -Wl,--as-needed\n' "$SHARED_OBJ_LDFLAGS" >> "$BUILD_ROOT/build_shared/src/Makefile"
   fi
   make -j"$JOBS"
   make install
