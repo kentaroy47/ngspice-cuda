@@ -42,18 +42,18 @@ Each preset generates a mixed-signal **ASAP7 7nm FinFET (`VDD = 0.70 V`, `Lg = 2
 
 ---
 
-## Measured Results (RTX PRO 6000 Blackwell Max-Q, cuDSS 1.0, 4T OpenMP, `reltol=1e-4`, Gear)
+## Measured Results (`v1.0.0`, RTX PRO 6000 Blackwell Max-Q, cuDSS 1.0, 16T OpenMP, `reltol=1e-4`, Gear)
 
-| Preset | Equations `N` | `R` / `C+CC` | FinFETs (StrongARM) | `lu_nnz` | `nnz_nl` (OSDI) | CPU KLU (`NGSPICE_CUDSS=0`) | GPU cuDSS (`T1 + L0-A`) | Speedup (E2E / F+S) | CPU vs GPU Accuracy (`max\|dV\|` / `RMS`) |
+| Preset | Equations `N` | `R` / `C+CC` | FinFETs (StrongARM) | `lu_nnz` (cuDSS) | `nnz_nl` (OSDI) | CPU KLU (`NGSPICE_CUDSS=0`) | **GPU `moderate` (Default)** | **Speedup (`moderate`)** | `conservative` / Verification |
 |---|---:|---|---:|---:|---:|---:|---:|---:|---|
-| **`schematic`** | `209` | `0` / `20` | `86` (`2`) | `1.3k` | `99.5%` | **`0.208 s`** (`937` it) | `0.745 s` (`952` it, forced) | **`0.28×`** / `0.07×` | `114.9 µV` / `13.3 µV` (**PASS**) |
-| **`small`** | `6,691` | `12.5k` / `13.6k` | `108` (`4`) | `0.96M` | `4.5%` | `58.54 s` (`749` it) | **`2.001 s`** (`748` it) | **`29.25×`** / **`35.10×`** | `466.4 µV` / `72.6 µV` (**PASS**) |
-| **`medium`** | `14,179` | `27.4k` / `29.5k` | `108` (`4`) | `2.45M` | `2.1%` | `198.30 s` (`760` it) | **`3.256 s`** (`760` it) | **`60.89×`** / **`69.14×`** | **`7.79 µV` / `1.30 µV`** (**PASS**) |
-| **`large`** | `35,866` | `70.0k` / `79.6k` | `184` (`8`) | `6.26M` (cuDSS) | `1.4%` | *(>1 h single-thread KLU)* | **`10.66 s`** (`839` it) | — | StrongARM `0.700/0.000 V` (**PASS**) |
-| **`xlarge`** | `60,434` | `118.5k` / `134.4k` | `260` (`12`) | `12.02M` (cuDSS) | `1.2%` | *(>3 h single-thread KLU)* | **`20.15 s`** (`941` it) | — | StrongARM `0.700/0.000 V` (**PASS**) |
+| **`schematic`** | `209` | `0` / `20` | `86` (`2`) | `1.3k` | `99.5%` | **`0.208 s`** | `0.745 s` *(forced)* | **`0.28×`** *(auto CPU)* | `cons` `RMS = 13.3 µV` (**PASS**) |
+| **`small`** | `6,691` | `12.5k` / `13.6k` | `108` (`4`) | `0.57M` | `4.5%` | `58.54 s` | **`0.85 s`** | **`69×`** | `122` nodes RCR, StrongARM `0.700/0.000 V` (**PASS**) |
+| **`medium`** | `14,179` | `27.4k` / `29.5k` | `108` (`4`) | `1.53M` | `2.1%` | `198.30 s` | **`1.24 s`** | **`160×`** | `cons`: **`2.25 s`** (`88×`, `0.0000 mV`); `lib`: **`1.20 s`** (`165×`) |
+| **`large`** | `35,866` | `70.0k` / `79.6k` | `184` (`8`) | `6.14M` | `1.4%` | *(>1 h single-thread KLU)* | **`2.77 s`** | — | `229` nodes RCR, StrongARM `0.700/0.000 V` (**PASS**) |
+| **`xlarge`** | `60,434` | `118.5k` / `134.4k` | `260` (`12`) | `11.65M` | `1.2%` | *(>3 h single-thread KLU)* | **`4.35 s`** | — | `cons`: **`8.44 s`**; `lib`: **`4.30 s`**; StrongARM `0.700/0.000 V` (**PASS**) |
 
 - **Honest pre-layout boundary (`schematic`)**: At `N = 209`, GPU launch overhead exceeds CPU KLU (`0.28×` when forced via `NGSPICE_CUDSS_MIN_N=1`); by default (`NGSPICE_CUDSS_MIN_N=5000`), pre-layout circuits automatically stay on CPU KLU.
-- **Exact convergence & sub-10 µV accuracy (`medium`)**: `760 / 760` identical Newton iterations, `0` singular matrices, **`60.89×`** end-to-end speedup (`69.14×` Factor+Solve), and **`max|dV| = 7.79 µV` / `RMS = 1.30 µV`** across all 6 observed signals.
+- **Exact & fast convergence (`medium` / `xlarge`)**: `conservative` preserves stock stepping (`2.25 s` / `88×` on `medium`, exact `RMS ≤ 1.3 µV` vs. CPU KLU); default `moderate` reaches **`160×`** (`1.24 s`) on `medium` and **`4.35 s`** on `60.4k`-eq `xlarge` with flat-OpenMP OSDI load and `0` singular matrices.
 
 ---
 

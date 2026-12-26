@@ -74,7 +74,7 @@ EOF
   NGSPICE_CUDSS=0 "$NGSPICE_BIN" -b "t1_lib_${c}.cir" > "t1_lib_${c}.log" 2>&1
 done
 
-# Post-.if/.else subckt .model dedup (Carbon P0-1 & P0-2 regression)
+# Post-.if/.else subckt .model dedup regression check
 cat <<'EOF' > t1_if_dedup.cir
 * Verify .if/.else subckt .model branches and dead .if(0) never cross-merge
 .subckt ncell d g s b use_lvt=0

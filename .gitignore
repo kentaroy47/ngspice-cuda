@@ -1,6 +1,8 @@
 build/
 install/
 bench_out/
+v1_test_out/
+batch_out/
 *.dat
 *.raw
 *.log

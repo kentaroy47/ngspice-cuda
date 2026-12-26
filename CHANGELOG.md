@@ -22,7 +22,7 @@ All notable changes to `ngspice-cuda` are documented in this file.
 
 ## [0.9.0] — 2026-12-26
 - Setup-time in-memory DC-exact Elmore-bounded passive RCR condensation (`cudss_rcr.h`, `NGSPICE_CUDSS_RCR=1`) with dual cumulative Elmore guards (`cseg` + degree-1 open-stub `tail_tau`), non-mutating output voltage reconstruction, full `CKTunsetup` restoration, and automatic disable on `.ac`/`.noise`/`.dc`/`.op`/`.tf`/`.pz`/`stop`/`@r[i]`/`@c[i]`/`savecurrents`.
-- `R`-adaptive `ag0_tol` / `L2-K` rescue gating, `O(n + nz)` KLU matrix compaction, and opt-in charge-safe `BSIM4v5` chunk bypass.
+- `R`-adaptive `ag0_tol` / `L2-K` rescue gating, `O(n + nz)` KLU matrix compaction, and charge-safe `BSIM4v5` chunk bypass (`NGSPICE_BSIM4_BYPASS=1`).
 
 ## [0.8.0] — 2026-12-26
 - Tier L2-W cached incremental partial-row Sherman-Morrison-Woodbury GPU solver (`NGSPICE_CUDSS_WOODBURY=1`) with multi-RHS basis caching and exact full-$N$ KCL verification.
