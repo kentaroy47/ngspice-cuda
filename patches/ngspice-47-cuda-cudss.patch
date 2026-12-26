@@ -1,5 +1,29 @@
---- a/src/frontend/inpcom.c
-+++ b/src/frontend/inpcom.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/frontend/device.c b/src/frontend/device.c
+--- a/src/frontend/device.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/frontend/device.c	2026-12-26 14:59:00.997053292 +0900
+@@ -1297,6 +1297,19 @@
+         return;
+     }
+ 
++#ifdef KLU
++    /* v0.9: If in-memory RCR condensation modified RES/CAP topology on the last run,
++     * cleanly unsetup & restore original RES/CAP instances before alter mutates parameters,
++     * and clear ci_inprogress so a subsequent resume cannot enter DCtran(reset=0) unsetup. */
++    if (ft_curckt->ci_ckt && ft_curckt->ci_ckt->CKTisSetup &&
++        ft_curckt->ci_ckt->CKTkluMODE && ft_curckt->ci_ckt->CKTmatrix &&
++        ft_curckt->ci_ckt->CKTmatrix->SMPkluMatrix &&
++        ft_curckt->ci_ckt->CKTmatrix->SMPkluMatrix->CUDSS_rcr_state != NULL) {
++        CKTunsetup(ft_curckt->ci_ckt);
++        ft_curckt->ci_inprogress = FALSE;
++    }
++#endif
++
+     /*
+      * when the assignment operator '=' is embedded in a wl_word
+      *  then split the word into several words
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/frontend/inpcom.c b/src/frontend/inpcom.c
+--- a/src/frontend/inpcom.c	2026-08-10 22:27:32.000000000 +0900
++++ b/src/frontend/inpcom.c	2026-12-25 12:08:32.843624026 +0900
 @@ -6167,6 +6167,436 @@
  
  */
@@ -498,8 +522,9 @@
              }
              tfree(tcrstr);
              tfree(mstr);
---- a/src/frontend/spiceif.c
-+++ b/src/frontend/spiceif.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/frontend/spiceif.c b/src/frontend/spiceif.c
+--- a/src/frontend/spiceif.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/frontend/spiceif.c	2026-12-26 15:00:32.774018410 +0900
 @@ -969,6 +969,7 @@
          dev = NULL;
      }
@@ -508,8 +533,40 @@
  
      /* Call to CKTtemp(ckt) will be invoked here only by 'altermod' commands,
         to set internal model parameters pParam of each instance for immediate use,
---- a/src/include/ngspice/cktdefs.h
-+++ b/src/include/ngspice/cktdefs.h
+@@ -976,7 +977,7 @@
+        Call only if CKTtime > 0 to avoid conflict with previous 'reset' command.
+        May contain side effects because called from many places.  h_vogt 110101
+     */
+-    if (do_model && (ckt->CKTtime > 0)) {
++    if (do_model && ckt->CKTisSetup && (ckt->CKTtime > 0)) {
+         int error = 0;
+         error = CKTtemp(ckt);
+         if (error)
+@@ -1589,6 +1590,10 @@
+         _foo(ckt->CKTstates[i], double, ckt->CKTnumStates);
+ 
+     size = SMPmatSize(ckt->CKTmatrix) + 1;
++#ifdef KLU
++    if (ckt->CKTkluMODE && ckt->CKTmaxEqNum > size)
++        size = ckt->CKTmaxEqNum;
++#endif
+     _foo(ckt->CKTrhs, double, size);
+     _foo(ckt->CKTrhsOld, double, size);
+     _foo(ckt->CKTrhsSpare, double, size);
+@@ -1759,6 +1764,10 @@
+ 
+ 
+     size = SMPmatSize(ckt->CKTmatrix) + 1;
++#ifdef KLU
++    if (ckt->CKTkluMODE && ckt->CKTmaxEqNum > size)
++        size = ckt->CKTmaxEqNum;
++#endif
+ 
+     _foo(ckt->CKTrhs, double, size);
+     _foo(ckt->CKTrhsOld, double, size);
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/include/ngspice/cktdefs.h b/src/include/ngspice/cktdefs.h
+--- a/src/include/ngspice/cktdefs.h	2026-08-10 22:26:57.000000000 +0900
++++ b/src/include/ngspice/cktdefs.h	2026-12-26 14:29:54.479801423 +0900
 @@ -158,6 +158,8 @@
      CKTnode *CKTnodes;          /* ??? */
      CKTnode *CKTlastNode;       /* ??? */
@@ -519,7 +576,15 @@
  
      /* This define should be somewhere else ??? */
  #define NODENAME(ckt,nodenum) CKTnodName(ckt,nodenum)
-@@ -493,6 +495,11 @@
+@@ -327,6 +329,7 @@
+ #ifdef KLU
+     unsigned int CKTkluMODE:1;
+     double CKTkluMemGrowFactor ;
++    int CKTrcrAllow ; /* v0.9: 1=pure TRAN w/o stop, 0=non-TRAN/stop, -1=NOISE (forbid RCR) */
+ #endif
+ };
+ 
+@@ -493,6 +496,11 @@
  extern int NIsenReinit(CKTcircuit *);
  extern int NIdIter (CKTcircuit *);
  extern void NInzIter(CKTcircuit *, int, int);
@@ -531,8 +596,9 @@
  #ifdef RFSPICE
  extern int NIspPreload(CKTcircuit*);
  extern int NIspSolve(CKTcircuit*);
---- a/src/include/ngspice/klu.h
-+++ b/src/include/ngspice/klu.h
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/include/ngspice/klu.h b/src/include/ngspice/klu.h
+--- a/src/include/ngspice/klu.h	2026-08-10 22:26:57.000000000 +0900
++++ b/src/include/ngspice/klu.h	2026-12-26 14:29:54.519800970 +0900
 @@ -952,6 +952,7 @@
      unsigned int row ;
      unsigned int col ;
@@ -541,7 +607,7 @@
      struct sKluLinkedListCOO *next ;
  } KluLinkedListCOO ;
  
-@@ -986,6 +987,41 @@
+@@ -986,6 +987,55 @@
      double *KLUmatrixTrashCOO ;                     /* KLU COO Trash Pointer for Ground Node not Stored in the Matrix */
      double **KLUmatrixDiag ;                        /* KLU pointer to diagonal element to perform Gmin */
      unsigned int KLUloadDiagGmin:1 ;                /* KLU flag to load Diag Gmin */
@@ -566,6 +632,20 @@
 +    int CUDSS_in_dctran ;                           /* 1 only inside DCtran() transient loop (excludes optran/dcpss) */
 +    int CUDSS_is_tran ;                             /* 1 during transient NIiter (for d_x_prev & GPU NIconvTest) */
 +    int CUDSS_pred_all_rhsold ;                     /* 1 if all active devices linearize at CKTrhsOld when gear_pred_active */
++    int CUDSS_need_pred_state_copy ;                /* 1 if OSDI or non-BSIM4v5 nonlinear devices need CKTstate1->0 copy */
++    void *CUDSS_rcr_state ;                         /* v0.9: In-memory setup-time RCR undo state (opaque) */
++    void (*CUDSS_rcr_restore)(void *) ;             /* Restores original RES/CAP nodes & values in CKTunsetup */
++    void (*CUDSS_rcr_free)(void *) ;                /* Frees undo state in SMPdestroy */
++    int CUDSS_rcr_n_stage2 ;                        /* Stage-2 TICER eliminated nodes (reconstructed in reverse order) */
++    int *CUDSS_rcr_s2_node ;                        /* Size n_stage2: eliminated 1-based node index */
++    int *CUDSS_rcr_s2_ptr ;                         /* Size n_stage2+1: CSR offsets into s2_nbr / s2_w */
++    int *CUDSS_rcr_s2_nbr ;                         /* 1-based neighbor node indices (0 = GND) */
++    double *CUDSS_rcr_s2_w ;                        /* Normalized weights g_k / g_tot */
++    int CUDSS_rcr_n_stage1 ;                        /* Stage-1 Short-R merged nodes (reconstructed after Stage-2) */
++    int *CUDSS_rcr_s1_src ;                         /* Size n_stage1: merged-away 1-based node */
++    int *CUDSS_rcr_s1_dst ;                         /* Size n_stage1: canonical survivor 1-based node (0 = GND) */
++    double *CUDSS_rcr_dump_buf ;                    /* Non-mutating scratch buffer for CKTdump RCR reconstruction */
++    int CUDSS_rcr_dump_len ;                        /* Allocated length of CUDSS_rcr_dump_buf */
 +    int CUDSS_chord_allow ;                         /* Tier L2-A: 0=no, 1=MODEINITFLOAT, 2=MODEINITPRED */
 +    int CUDSS_chord_iterno ;                        /* Tier L2-A: current NIiter iteration number (1-based) */
 +    int CUDSS_chord_res_fail ;                      /* Tier L2-A: 1 if GPU KCL residual exceeded tol on Chord solve */
@@ -583,7 +663,7 @@
  
  #ifdef CIDER
      int *KLUmatrixColCOOforCIDER ;             /* KLU Col Index for COO storage (for CIDER) */
-@@ -996,6 +1032,47 @@
+@@ -996,6 +1046,65 @@
  
  } KLUmatrix ;
  
@@ -608,6 +688,24 @@
 +                                const double *delta_old, double abstol, double reltol,
 +                                double chgtol, double trtol, int smart_lte, double *timeStep) ;
 +double cudss_klu_t1_gpucap_read_ccap (KLUmatrix *km, int cap_idx) ;
++double *cudss_klu_get_pinned_rhs (KLUmatrix *km) ;
++void SMPexpandRcrNodes (KLUmatrix *km, double *rhs, int rhs_len) ;
++void SMPexpandRcrNodesComplex (KLUmatrix *km, double *rhs, double *irhs, int rhs_len) ;
++
++/* v0.9 In-memory setup-time passive RCR condensation element descriptor */
++typedef struct sCudssRcrElem {
++    void *inst ;
++    int pos ;
++    int neg ;
++    double val ;
++    double orig_val ;
++    double orig_m ;
++    double orig_scale ;
++    int orig_pos ;
++    int orig_neg ;
++    unsigned char orig_m_given ;
++    unsigned char orig_scale_given ;
++} CudssRcrElem ;
 +
 +/* Phase 3 (v0.6): Native Complex Uniform-Batch GPU .ac / .noise solver (defined in klusmp.c) */
 +int cudss_klu_complex_batch_available (KLUmatrix *km) ;
@@ -631,8 +729,9 @@
  /* ========================================================================== */
  /* === KLU version ========================================================== */
  /* ========================================================================== */
---- a/src/maths/KLU/klusmp.c
-+++ b/src/maths/KLU/klusmp.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/maths/KLU/klusmp.c b/src/maths/KLU/klusmp.c
+--- a/src/maths/KLU/klusmp.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/maths/KLU/klusmp.c	2026-12-26 14:59:00.684056822 +0900
 @@ -24,6 +24,9 @@
  
  #include "ngspice/mif.h"
@@ -643,7 +742,7 @@
  
  static int
  CircuitIsDigital (void)
-@@ -43,8 +46,380 @@
+@@ -43,8 +46,478 @@
      unsigned int col ;
      double *pointer ;
      unsigned int group ;
@@ -1021,10 +1120,108 @@
 +#endif
 +}
 +
++double *
++cudss_klu_get_pinned_rhs (KLUmatrix *km)
++{
++#ifdef NGSPICE_CUDSS
++    return cudss_klu_get_pinned_rhs_impl (km) ;
++#else
++    (void) km ;
++    return NULL ;
++#endif
++}
++
++#ifdef NGSPICE_CUDSS
++int
++cudss_klu_has_gpu (void)
++{
++    static int cached = -1 ;
++    if (cached < 0) {
++        int cnt = 0 ;
++        cudaError_t ce = cudaGetDeviceCount (&cnt) ;
++        cached = (ce == cudaSuccess && cnt > 0) ? 1 : 0 ;
++    }
++    return cached ;
++}
++#endif
++
++void
++SMPexpandRcrNodes (KLUmatrix *km, double *rhs, int rhs_len)
++{
++    if (!km || !rhs || rhs_len <= 1) return ;
++    /* 1. Reconstruct Stage-2 TICER nodes in reverse elimination order */
++    if (km->CUDSS_rcr_n_stage2 > 0 && km->CUDSS_rcr_s2_node && km->CUDSS_rcr_s2_ptr) {
++        const int *s2_node = km->CUDSS_rcr_s2_node ;
++        const int *s2_ptr  = km->CUDSS_rcr_s2_ptr ;
++        const int *s2_nbr  = km->CUDSS_rcr_s2_nbr ;
++        const double *s2_w = km->CUDSS_rcr_s2_w ;
++        for (int k = km->CUDSS_rcr_n_stage2 - 1 ; k >= 0 ; --k) {
++            int u = s2_node [k] ;
++            if (u <= 0 || u >= rhs_len) continue ;
++            double acc = 0.0 ;
++            int p0 = s2_ptr [k], p1 = s2_ptr [k + 1] ;
++            for (int p = p0 ; p < p1 ; ++p) {
++                int nb = s2_nbr [p] ;
++                if (nb > 0 && nb < rhs_len) acc += s2_w [p] * rhs [nb] ;
++            }
++            rhs [u] = acc ;
++        }
++    }
++    /* 2. Reconstruct Stage-1 Short-R merged nodes from canonical roots */
++    if (km->CUDSS_rcr_n_stage1 > 0 && km->CUDSS_rcr_s1_src && km->CUDSS_rcr_s1_dst) {
++        const int *src = km->CUDSS_rcr_s1_src ;
++        const int *dst = km->CUDSS_rcr_s1_dst ;
++        for (int k = 0 ; k < km->CUDSS_rcr_n_stage1 ; ++k) {
++            int u = src [k], r = dst [k] ;
++            if (u > 0 && u < rhs_len) {
++                rhs [u] = (r > 0 && r < rhs_len) ? rhs [r] : 0.0 ;
++            }
++        }
++    }
++}
++
++void
++SMPexpandRcrNodesComplex (KLUmatrix *km, double *rhs, double *irhs, int rhs_len)
++{
++    if (!km || !rhs || !irhs || rhs_len <= 1) return ;
++    if (km->CUDSS_rcr_n_stage2 > 0 && km->CUDSS_rcr_s2_node && km->CUDSS_rcr_s2_ptr) {
++        const int *s2_node = km->CUDSS_rcr_s2_node ;
++        const int *s2_ptr  = km->CUDSS_rcr_s2_ptr ;
++        const int *s2_nbr  = km->CUDSS_rcr_s2_nbr ;
++        const double *s2_w = km->CUDSS_rcr_s2_w ;
++        for (int k = km->CUDSS_rcr_n_stage2 - 1 ; k >= 0 ; --k) {
++            int u = s2_node [k] ;
++            if (u <= 0 || u >= rhs_len) continue ;
++            double ar = 0.0, ai = 0.0 ;
++            int p0 = s2_ptr [k], p1 = s2_ptr [k + 1] ;
++            for (int p = p0 ; p < p1 ; ++p) {
++                int nb = s2_nbr [p] ;
++                if (nb > 0 && nb < rhs_len) {
++                    ar += s2_w [p] * rhs [nb] ;
++                    ai += s2_w [p] * irhs [nb] ;
++                }
++            }
++            rhs [u]  = ar ;
++            irhs [u] = ai ;
++        }
++    }
++    if (km->CUDSS_rcr_n_stage1 > 0 && km->CUDSS_rcr_s1_src && km->CUDSS_rcr_s1_dst) {
++        const int *src = km->CUDSS_rcr_s1_src ;
++        const int *dst = km->CUDSS_rcr_s1_dst ;
++        for (int k = 0 ; k < km->CUDSS_rcr_n_stage1 ; ++k) {
++            int u = src [k], r = dst [k] ;
++            if (u > 0 && u < rhs_len) {
++                rhs [u]  = (r > 0 && r < rhs_len) ? rhs [r]  : 0.0 ;
++                irhs [u] = (r > 0 && r < rhs_len) ? irhs [r] : 0.0 ;
++            }
++        }
++    }
++}
++
  static int
  CompareRow (const void *a, const void *b)
  {
-@@ -163,6 +538,7 @@
+@@ -163,6 +636,7 @@
  
          /* Set the Matrix as Real */
          Matrix->SMPkluMatrix->KLUmatrixIsComplex = KLUmatrixReal ;
@@ -1032,7 +1229,7 @@
  
          return ;
      }
-@@ -179,6 +555,7 @@
+@@ -179,6 +653,7 @@
          MatrixCOO [i].col = temp->col ;
          MatrixCOO [i].pointer = temp->pointer ;
          MatrixCOO [i].group = 0 ;
@@ -1040,19 +1237,101 @@
          current = temp ;
          temp = temp->next ;
          free (current->pointer) ; // We need only the memory address, we don't need to access it
-@@ -266,9 +643,9 @@
+@@ -208,49 +683,39 @@
+         i = j ;
+     }
+ 
+-    /* Look for columns with all structural zeroes, not numerical zeroes - Circuits Matrix are NxN, so checking for columns is sufficient */
+-    unsigned int n = MatrixCOO [Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ - 1].col + 1 ;
+-//    Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingOldToNew = (unsigned int *) malloc ((n + 1) * sizeof (unsigned int)) ;
+-    Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld = (unsigned int *) malloc ((n + 1) * sizeof (unsigned int)) ;
++    /* v0.9: Exact O(n + nz) node collapsing (replaces upstream O(gaps * nz) shift loop and
++     * fixes off-by-one when low-index nodes are collapsed). MatrixCOO row/col are 0-based;
++     * KLUmatrixNodeCollapsingNewToOld[new_col + 1] maps to 1-based original CKTnode index. */
++    unsigned int max_idx = 0 ;
+     for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ ; i++) {
+-        // Initialization
+-//        Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingOldToNew [MatrixCOO [i].col] = MatrixCOO [i].col ;
+-        Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld [MatrixCOO [i].col] = MatrixCOO [i].col ;
+-    }
+-//    Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingOldToNew [n] = n ;
+-    Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld [n] = n ;
+-
+-    unsigned int search_index = 0 ;
+-    while (search_index < Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ - 1)
+-    {
+-        int col_index = -1 ;
+-        unsigned int col_diff = 0 ;
+-        for (i = search_index, j = search_index + 1 ; i < Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ - 1 ; i++, j++)
+-        {
+-            col_diff = MatrixCOO [j].col - MatrixCOO [i].col ;
+-            if (col_diff > 1)
+-            {
+-                col_index = (int)(MatrixCOO [i].col) ;
+-                break ;
+-            }
+-        }
+-        search_index = i ;
+-
+-        /* If col_index != -1 --> Row/Col elimination of all nodes greater than this one - compact by col_diff */
+-        if (col_index != -1)
+-        {
+-            for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ ; i++)
+-            {
+-                if (MatrixCOO [i].col > (unsigned int)col_index) {
+-//                    Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingOldToNew [MatrixCOO [i].col] = MatrixCOO [i].col - col_diff + 1 ;
+-                    Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld [MatrixCOO [i].col - col_diff + 1] = MatrixCOO [i].col ;
+-                    MatrixCOO [i].col = MatrixCOO [i].col - col_diff + 1 ;
+-                }
+-                if (MatrixCOO [i].row > (unsigned int)col_index) {
+-                    MatrixCOO [i].row = MatrixCOO [i].row - col_diff + 1 ;
+-                }
+-            }
++        if (MatrixCOO [i].col > max_idx) max_idx = MatrixCOO [i].col ;
++        if (MatrixCOO [i].row > max_idx) max_idx = MatrixCOO [i].row ;
++    }
++    unsigned int n = max_idx + 1 ;
++    unsigned int new_cnt = 0 ;
++    Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld = (unsigned int *) calloc ((size_t) (n + 1), sizeof (unsigned int)) ;
++    {
++        unsigned char *used = (unsigned char *) calloc ((size_t) n, 1) ;
++        unsigned int *old2new = (unsigned int *) malloc ((size_t) n * sizeof (unsigned int)) ;
++        for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ ; i++) {
++            used [MatrixCOO [i].col] = 1 ;
++            used [MatrixCOO [i].row] = 1 ;
++        }
++        for (i = 0 ; i < n ; i++) {
++            if (used [i]) {
++                old2new [i] = new_cnt ;
++                Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld [new_cnt + 1] = i + 1 ;
++                new_cnt++ ;
++            } else {
++                old2new [i] = 0 ;
++            }
++        }
++        for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ ; i++) {
++            MatrixCOO [i].col = old2new [MatrixCOO [i].col] ;
++            MatrixCOO [i].row = old2new [MatrixCOO [i].row] ;
+         }
++        free (used) ;
++        free (old2new) ;
+     }
+ 
+     /* Assign labels to avoid duplicates */
+@@ -266,9 +731,9 @@
          }
      }
  
 -    /* Assign N and NZ */
-+    /* Assign N and NZ (keep pre-collapse n+1 for KLUmatrixNrhs so collapsed old indices never overflow RHS arrays!) */
-     Matrix->SMPkluMatrix->KLUmatrixN = (unsigned int)MatrixCOO [Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ - 1].col + 1 ;
+-    Matrix->SMPkluMatrix->KLUmatrixN = (unsigned int)MatrixCOO [Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ - 1].col + 1 ;
 -    Matrix->SMPkluMatrix->KLUmatrixNrhs = Matrix->SMPkluMatrix->KLUmatrixN + 1 ;
++    /* Assign N and NZ (use compacted new_cnt covering both rows & cols; keep pre-collapse n+1 for KLUmatrixNrhs) */
++    Matrix->SMPkluMatrix->KLUmatrixN = new_cnt ;
 +    Matrix->SMPkluMatrix->KLUmatrixNrhs = n + 1 ;
      Matrix->SMPkluMatrix->KLUmatrixNZ = MatrixCOO [Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ - 1].group + 1 ;
  
      /* Allocate Diag Gmin CSC Vector */
-@@ -288,6 +665,14 @@
+@@ -288,6 +753,14 @@
      Matrix->SMPkluMatrix->KLUmatrixAxComplex = (double *) malloc (2 * Matrix->SMPkluMatrix->KLUmatrixNZ * sizeof (double)) ;
      Matrix->SMPkluMatrix->KLUmatrixIntermediate = (double *) malloc (Matrix->SMPkluMatrix->KLUmatrixN * sizeof (double)) ;
      Matrix->SMPkluMatrix->KLUmatrixIntermediateComplex = (double *) malloc (2 * Matrix->SMPkluMatrix->KLUmatrixN * sizeof (double)) ;
@@ -1067,7 +1346,7 @@
  
      /* Copy back the Matrix in partial CSC */
      for (i = 0, current_group = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ ; i++)
-@@ -298,6 +683,7 @@
+@@ -298,6 +771,7 @@
  
          Ap_COO [current_group] = MatrixCOO [i].col ;
          Matrix->SMPkluMatrix->KLUmatrixAi [current_group] = (int)MatrixCOO [i].row ;
@@ -1075,7 +1354,7 @@
          Matrix->SMPkluMatrix->KLUmatrixBindStructCOO [i].COO = MatrixCOO [i].pointer ;
          Matrix->SMPkluMatrix->KLUmatrixBindStructCOO [i].CSC = &(Matrix->SMPkluMatrix->KLUmatrixAx [current_group]) ;
          Matrix->SMPkluMatrix->KLUmatrixBindStructCOO [i].CSC_Complex = &(Matrix->SMPkluMatrix->KLUmatrixAxComplex [2 * current_group]) ;
-@@ -427,6 +813,10 @@
+@@ -427,6 +901,10 @@
              temp->row = (unsigned int)Row ;
              temp->col = (unsigned int)Col ;
              temp->pointer = (double *) malloc (sizeof (double)) ;
@@ -1086,7 +1365,7 @@
              temp->next = Matrix->SMPkluMatrix->KLUmatrixLinkedListCOO ;
              Matrix->SMPkluMatrix->KLUmatrixLinkedListCOO = temp ;
              Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ++ ;
-@@ -584,6 +974,18 @@
+@@ -584,6 +1062,18 @@
            return 0 ;
          }
  
@@ -1105,7 +1384,7 @@
          if (Matrix->SMPkluMatrix->KLUloadDiagGmin) {
              LoadGmin_CSC (Matrix->SMPkluMatrix->KLUmatrixDiag, Matrix->SMPkluMatrix->KLUmatrixN, Gmin) ;
          }
-@@ -709,6 +1111,12 @@
+@@ -709,6 +1199,12 @@
  
          Matrix->SMPkluMatrix->KLUmatrixCommon->tol = PivRel ;
  
@@ -1118,7 +1397,7 @@
          if (Matrix->SMPkluMatrix->KLUmatrixNumeric != NULL) {
              klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
          }
-@@ -763,10 +1171,27 @@
+@@ -763,10 +1259,27 @@
            return 0 ;
          }
  
@@ -1147,7 +1426,7 @@
  
          if (Matrix->SMPkluMatrix->KLUmatrixNumeric != NULL) {
              klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
-@@ -897,19 +1322,44 @@
+@@ -897,19 +1410,44 @@
  
      if (Matrix->CKTkluMODE)
      {
@@ -1203,7 +1482,7 @@
          }
      } else {
          spSolveTransposed (Matrix->SPmatrix, RHS, RHS, iRHS, iRHS) ;
-@@ -931,19 +1381,43 @@
+@@ -931,19 +1469,43 @@
  
      if (Matrix->CKTkluMODE)
      {
@@ -1258,7 +1537,7 @@
          }
      } else {
          spSolve (Matrix->SPmatrix, RHS, RHS, iRHS, iRHS) ;
-@@ -969,12 +1443,34 @@
+@@ -969,12 +1531,56 @@
            return ;
          }
  
@@ -1275,8 +1554,30 @@
 +            RHS [0] = 0.0 ;
 +            return ;
 +        }
++        /* v0.9: Even when nodes are collapsed (!ident_map), pack directly into cuDSS pinned h_b
++         * so H2D/D2H stays 100% async pinned DMA with zero staging copy! */
++        if (Matrix->SMPkluMatrix->CUDSSctx != NULL &&
++            !Matrix->SMPkluMatrix->CUDSS_t1_ident_map &&
++            ngspice_cudss_t1_enabled ()) {
++            double *pinned = cudss_klu_get_pinned_rhs (Matrix->SMPkluMatrix) ;
++            if (pinned != NULL) {
++                const unsigned int kn = Matrix->SMPkluMatrix->KLUmatrixN ;
++                const unsigned int * __restrict__ n2o = Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld ;
++                for (i = 0 ; i < kn ; i++) {
++                    unsigned int old_nd = n2o [i + 1] ;
++                    pinned [i] = (old_nd != 0) ? RHS [old_nd] : 0.0 ;
++                }
++                ret = cudss_klu_solve_ex (Matrix->SMPkluMatrix, pinned) ;
++                memset (RHS, 0, (size_t) Matrix->SMPkluMatrix->KLUmatrixNrhs * sizeof (double)) ;
++                for (i = 0 ; i < kn ; i++) {
++                    unsigned int old_nd = n2o [i + 1] ;
++                    if (old_nd != 0) RHS [old_nd] = pinned [i] ;
++                }
++                return ;
+             }
+         }
 +#endif
-+
+ 
 +        if (Matrix->SMPkluMatrix->CUDSS_t1_ident_map && ngspice_cudss_t1_enabled ()) {
 +            memcpy (Matrix->SMPkluMatrix->KLUmatrixIntermediate, RHS + 1,
 +                    (size_t) Matrix->SMPkluMatrix->KLUmatrixN * sizeof (double)) ;
@@ -1285,9 +1586,9 @@
 +                if (Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld [i + 1] != 0) {
 +                    Matrix->SMPkluMatrix->KLUmatrixIntermediate [i] = RHS [Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld [i + 1]] ;
 +                }
-             }
-         }
- 
++            }
++        }
++
 +#ifdef NGSPICE_CUDSS
 +        if (Matrix->SMPkluMatrix->CUDSSctx != NULL) {
 +            ret = cudss_klu_solve_ex (Matrix->SMPkluMatrix, Matrix->SMPkluMatrix->KLUmatrixIntermediate) ;
@@ -1296,7 +1597,7 @@
          ret = klu_solve (Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumeric, (int)Matrix->SMPkluMatrix->KLUmatrixN, 1,
                           Matrix->SMPkluMatrix->KLUmatrixIntermediate, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
  
-@@ -1003,13 +1499,19 @@
+@@ -1003,13 +1609,19 @@
              }
          }
  
@@ -1322,7 +1623,7 @@
              }
          }
      } else {
-@@ -1090,8 +1592,9 @@
+@@ -1090,8 +1702,9 @@
      int Error ;
  
      if (Matrix->CKTkluMODE) {
@@ -1334,7 +1635,7 @@
          Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ = 0 ;
          Matrix->SMPkluMatrix->KLUmatrixLinkedListCOO = NULL ;
  
-@@ -1111,6 +1614,41 @@
+@@ -1111,6 +1724,41 @@
  //        Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingOldToNew = NULL ;
          Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld = NULL ;
          Matrix->SMPkluMatrix->KLUmatrixDiag = NULL ;
@@ -1376,7 +1677,7 @@
  
          /* Initialize the KLU Common Data Structure */
          klu_defaults (Matrix->SMPkluMatrix->KLUmatrixCommon) ;
-@@ -1135,8 +1673,9 @@
+@@ -1135,8 +1783,9 @@
      unsigned int i ;
  
      if (Matrix->CKTkluMODE) {
@@ -1388,7 +1689,7 @@
  
          /* Initialize the KLU Matrix Internal Pointers */
          Matrix->SMPkluMatrix->KLUmatrixCommon = (klu_common *) malloc (sizeof (klu_common)) ; ;
-@@ -1156,6 +1695,41 @@
+@@ -1156,6 +1805,41 @@
          Matrix->SMPkluMatrix->KLUmatrixValueComplexCOOforCIDER = NULL ;
  
          Matrix->SMPkluMatrix->KLUmatrixDiag = NULL ;
@@ -1430,13 +1731,36 @@
  
          /* Initialize the KLU Common Data Structure */
          klu_defaults (Matrix->SMPkluMatrix->KLUmatrixCommon) ;
-@@ -1190,6 +1764,26 @@
+@@ -1190,6 +1874,49 @@
  {
      if (Matrix->CKTkluMODE)
      {
 +#ifdef NGSPICE_CUDSS
 +        cudss_klu_destroy (Matrix->SMPkluMatrix) ;
 +#endif
++        if (Matrix->SMPkluMatrix->CUDSS_rcr_state && Matrix->SMPkluMatrix->CUDSS_rcr_free) {
++            Matrix->SMPkluMatrix->CUDSS_rcr_free (Matrix->SMPkluMatrix->CUDSS_rcr_state) ;
++        }
++        Matrix->SMPkluMatrix->CUDSS_rcr_state = NULL ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_restore = NULL ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_free = NULL ;
++        free (Matrix->SMPkluMatrix->CUDSS_rcr_s2_node) ;
++        free (Matrix->SMPkluMatrix->CUDSS_rcr_s2_ptr) ;
++        free (Matrix->SMPkluMatrix->CUDSS_rcr_s2_nbr) ;
++        free (Matrix->SMPkluMatrix->CUDSS_rcr_s2_w) ;
++        free (Matrix->SMPkluMatrix->CUDSS_rcr_s1_src) ;
++        free (Matrix->SMPkluMatrix->CUDSS_rcr_s1_dst) ;
++        free (Matrix->SMPkluMatrix->CUDSS_rcr_dump_buf) ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_n_stage2 = 0 ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_s2_node = NULL ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_s2_ptr = NULL ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_s2_nbr = NULL ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_s2_w = NULL ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_n_stage1 = 0 ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_s1_src = NULL ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_s1_dst = NULL ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_dump_buf = NULL ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_dump_len = 0 ;
 +        if (Matrix->SMPkluMatrix->CUDSS_t1_cap_soa && Matrix->SMPkluMatrix->CUDSS_t1_cap_soa_free) {
 +            Matrix->SMPkluMatrix->CUDSS_t1_cap_soa_free (Matrix->SMPkluMatrix->CUDSS_t1_cap_soa) ;
 +        }
@@ -1457,13 +1781,36 @@
          klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
          klu_free_symbolic (&(Matrix->SMPkluMatrix->KLUmatrixSymbolic), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
          free (Matrix->SMPkluMatrix->KLUmatrixAp) ;
-@@ -1226,6 +1820,26 @@
+@@ -1226,6 +1953,49 @@
  {
      if (Matrix->CKTkluMODE)
      {
 +#ifdef NGSPICE_CUDSS
 +        cudss_klu_destroy (Matrix->SMPkluMatrix) ;
 +#endif
++        if (Matrix->SMPkluMatrix->CUDSS_rcr_state && Matrix->SMPkluMatrix->CUDSS_rcr_free) {
++            Matrix->SMPkluMatrix->CUDSS_rcr_free (Matrix->SMPkluMatrix->CUDSS_rcr_state) ;
++        }
++        Matrix->SMPkluMatrix->CUDSS_rcr_state = NULL ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_restore = NULL ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_free = NULL ;
++        free (Matrix->SMPkluMatrix->CUDSS_rcr_s2_node) ;
++        free (Matrix->SMPkluMatrix->CUDSS_rcr_s2_ptr) ;
++        free (Matrix->SMPkluMatrix->CUDSS_rcr_s2_nbr) ;
++        free (Matrix->SMPkluMatrix->CUDSS_rcr_s2_w) ;
++        free (Matrix->SMPkluMatrix->CUDSS_rcr_s1_src) ;
++        free (Matrix->SMPkluMatrix->CUDSS_rcr_s1_dst) ;
++        free (Matrix->SMPkluMatrix->CUDSS_rcr_dump_buf) ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_n_stage2 = 0 ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_s2_node = NULL ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_s2_ptr = NULL ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_s2_nbr = NULL ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_s2_w = NULL ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_n_stage1 = 0 ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_s1_src = NULL ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_s1_dst = NULL ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_dump_buf = NULL ;
++        Matrix->SMPkluMatrix->CUDSS_rcr_dump_len = 0 ;
 +        if (Matrix->SMPkluMatrix->CUDSS_t1_cap_soa && Matrix->SMPkluMatrix->CUDSS_t1_cap_soa_free) {
 +            Matrix->SMPkluMatrix->CUDSS_t1_cap_soa_free (Matrix->SMPkluMatrix->CUDSS_t1_cap_soa) ;
 +        }
@@ -1484,7 +1831,7 @@
          klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
          klu_free_symbolic (&(Matrix->SMPkluMatrix->KLUmatrixSymbolic), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
          free (Matrix->SMPkluMatrix->KLUmatrixAp) ;
-@@ -1269,6 +1883,16 @@
+@@ -1269,6 +2039,16 @@
            return 0 ;
          }
  
@@ -1501,9 +1848,21 @@
          Matrix->SMPkluMatrix->KLUmatrixSymbolic = klu_analyze ((int)Matrix->SMPkluMatrix->KLUmatrixN, Matrix->SMPkluMatrix->KLUmatrixAp,
                                                                 Matrix->SMPkluMatrix->KLUmatrixAi, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
  
---- a/src/maths/ni/niconv.c
-+++ b/src/maths/ni/niconv.c
-@@ -37,6 +37,63 @@
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/maths/ni/niconv.c b/src/maths/ni/niconv.c
+--- a/src/maths/ni/niconv.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/maths/ni/niconv.c	2026-12-26 15:00:00.904377775 +0900
+@@ -30,6 +30,10 @@
+ 
+     node = ckt->CKTnodes;
+     size = SMPmatSize(ckt->CKTmatrix);
++#ifdef KLU
++    if (ckt->CKTkluMODE && (ckt->CKTmaxEqNum - 1) > size)
++        size = ckt->CKTmaxEqNum - 1;
++#endif
+ #ifdef STEPDEBUG
+     for (i=1;i<=size;i++) {
+         new =  ckt->CKTrhs [i] ;
+@@ -37,8 +41,66 @@
          printf("chk for convergence:   %s    new: %g    old: %g\n",CKTnodName(ckt,i),new,old);
      }
  #endif /* STEPDEBUG */
@@ -1529,11 +1888,11 @@
 +        if (!ckt->CKTnodeIsVolt || ckt->CKTnodeIsVoltSize < size) {
 +            FREE(ckt->CKTnodeIsVolt);
 +            ckt->CKTnodeIsVolt = TMALLOC(unsigned char, size + 1);
++            memset(ckt->CKTnodeIsVolt, 0, (size_t) (size + 1));
 +            ckt->CKTnodeIsVoltSize = size;
-+            CKTnode *nd = ckt->CKTnodes;
-+            for (i = 1; i <= size; i++) {
-+                nd = nd->next;
-+                ckt->CKTnodeIsVolt[i] = (nd && nd->type == SP_VOLTAGE) ? 1 : 0;
++            for (CKTnode *nd = ckt->CKTnodes; nd; nd = nd->next) {
++                if (nd->number > 0 && nd->number <= size && nd->type == SP_VOLTAGE)
++                    ckt->CKTnodeIsVolt[nd->number] = 1;
 +            }
 +        }
 +        const double * __restrict__ rhs_new = ckt->CKTrhs;
@@ -1566,8 +1925,11 @@
 +#endif
      for (i=1;i<=size;i++) {
          node = node->next;
++        if (!node) break;
          new =  ckt->CKTrhs [i] ;
-@@ -79,6 +136,9 @@
+         old =  ckt->CKTrhsOld [i] ;
+         if (isnan(new)) {
+@@ -79,6 +141,9 @@
          }
      }
  
@@ -1577,8 +1939,9 @@
  #ifdef NEWCONV
      i = CKTconvTest(ckt);
      /* The individual testers, called by CKTconvTest, set
---- a/src/maths/ni/niiter.c
-+++ b/src/maths/ni/niiter.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/maths/ni/niiter.c b/src/maths/ni/niiter.c
+--- a/src/maths/ni/niiter.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/maths/ni/niiter.c	2026-12-25 22:55:18.408991035 +0900
 @@ -116,6 +116,15 @@
  #ifdef KLU
                  if (ckt->CKTkluMODE) {
@@ -1676,8 +2039,9 @@
  
  #ifdef STEPDEBUG
              printf("noncon is %d\n", ckt->CKTnoncon);
---- a/src/maths/ni/niniter.c
-+++ b/src/maths/ni/niniter.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/maths/ni/niniter.c b/src/maths/ni/niniter.c
+--- a/src/maths/ni/niniter.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/maths/ni/niniter.c	2026-12-25 21:10:51.044668122 +0900
 @@ -22,15 +22,18 @@
  {
      int i;
@@ -1704,8 +2068,9 @@
      SMPcaSolve(ckt->CKTmatrix, ckt->CKTrhs, ckt->CKTirhs, ckt->CKTrhsSpare,
  	    ckt->CKTirhsSpare);
  
---- a/src/maths/ni/nireinit.c
-+++ b/src/maths/ni/nireinit.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/maths/ni/nireinit.c b/src/maths/ni/nireinit.c
+--- a/src/maths/ni/nireinit.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/maths/ni/nireinit.c	2026-12-25 21:10:51.010668502 +0900
 @@ -33,6 +33,9 @@
          size = (int)ckt->CKTmatrix->SMPkluMatrix->KLUmatrixNrhs;
      }
@@ -1716,8 +2081,9 @@
  
      CKALLOC(CKTrhs,size+1,double);
      CKALLOC(CKTrhsOld,size+1,double);
---- a/src/spicelib/analysis/acan.c
-+++ b/src/spicelib/analysis/acan.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/analysis/acan.c b/src/spicelib/analysis/acan.c
+--- a/src/spicelib/analysis/acan.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/analysis/acan.c	2026-12-25 21:14:10.937432339 +0900
 @@ -9,6 +9,23 @@
  #include "ngspice/acdefs.h"
  #include "ngspice/devdefs.h"
@@ -2116,8 +2482,9 @@
          for (i = 0; i < ckt->enh->rshunt_data.num_nodes; i++) {
              *(ckt->enh->rshunt_data.diag[i]) +=
                  ckt->enh->rshunt_data.gshunt;
---- a/src/spicelib/analysis/cktacct.c
-+++ b/src/spicelib/analysis/cktacct.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/analysis/cktacct.c b/src/spicelib/analysis/cktacct.c
+--- a/src/spicelib/analysis/cktacct.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/analysis/cktacct.c	2026-12-25 01:04:42.489549458 +0900
 @@ -58,14 +58,21 @@
  	if ( ckt->CKTmatrix != NULL ) {
  #ifdef KLU
@@ -2157,8 +2524,37 @@
                  ckt->CKTmatrix->SMPkluMatrix->KLUmatrixNumeric) {
  		val->iValue =
                      ckt->CKTmatrix->SMPkluMatrix->KLUmatrixNumeric->lnz +
---- a/src/spicelib/analysis/cktdest.c
-+++ b/src/spicelib/analysis/cktdest.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/analysis/cktacdum.c b/src/spicelib/analysis/cktacdum.c
+--- a/src/spicelib/analysis/cktacdum.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/analysis/cktacdum.c	2026-12-26 14:29:54.742798442 +0900
+@@ -32,6 +32,24 @@
+     valueData.v.numValue = ckt->CKTmaxEqNum-1;
+     data = TMALLOC(IFcomplex, ckt->CKTmaxEqNum - 1);
+     valueData.v.vec.cVec = data;
++#ifdef KLU
++    if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix &&
++        (ckt->CKTmatrix->SMPkluMatrix->CUDSS_rcr_n_stage1 > 0 ||
++         ckt->CKTmatrix->SMPkluMatrix->CUDSS_rcr_n_stage2 > 0)) {
++        int nlen = ckt->CKTmaxEqNum;
++        double *tr = TMALLOC(double, nlen);
++        double *ti = TMALLOC(double, nlen);
++        memcpy(tr, rhsold, (size_t) nlen * sizeof(double));
++        memcpy(ti, irhsold, (size_t) nlen * sizeof(double));
++        SMPexpandRcrNodesComplex(ckt->CKTmatrix->SMPkluMatrix, tr, ti, nlen);
++        for (i=0;i<nlen-1;i++) {
++            data[i].real = tr[i+1];
++            data[i].imag = ti[i+1];
++        }
++        FREE(tr);
++        FREE(ti);
++    } else
++#endif
+     for (i=0;i<ckt->CKTmaxEqNum-1;i++) {
+         data[i].real = rhsold[i+1];
+         data[i].imag = irhsold[i+1];
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/analysis/cktdest.c b/src/spicelib/analysis/cktdest.c
+--- a/src/spicelib/analysis/cktdest.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/analysis/cktdest.c	2026-12-25 08:15:14.043829347 +0900
 @@ -31,6 +31,8 @@
      if (!ckt)
          return (E_NOTFOUND);
@@ -2177,8 +2573,141 @@
  
      /* LTRA code addition */
      if (ckt->CKTtimePoints != NULL)
---- a/src/spicelib/analysis/cktload.c
-+++ b/src/spicelib/analysis/cktload.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/analysis/cktdojob.c b/src/spicelib/analysis/cktdojob.c
+--- a/src/spicelib/analysis/cktdojob.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/analysis/cktdojob.c	2026-12-26 14:59:00.820055288 +0900
+@@ -10,9 +10,12 @@
+ #include "ngspice/trandefs.h"
+ #include "ngspice/cpextern.h"
+ #include "ngspice/fteext.h"
++#include "ngspice/ftedebug.h"
+ 
+ #include "analysis.h"
+ 
++extern struct dbcomm *dbs;
++
+ #ifdef XSPICE
+ /* gtri - add - wbk - 11/26/90 - add include for MIF and EVT global data */
+ #include "ngspice/mif.h"
+@@ -125,12 +128,11 @@
+     if (ckt->CKTnewtrunc)
+         fprintf(stdout, "Note: Voltage based truncation error correction selected\n");
+ 
+-    /* call altermod and alter on device and model parameters assembled in
+-       devtlist and modtlist (if using temper) because we have a new temperature */
+-    inp_evaluate_temper(ft_curckt);
+-
+     error = 0;
+ 
++    if (!reset && !ckt->CKTisSetup)
++        reset = 1;
++
+     if (reset) {
+ 
+         ckt->CKTdelta = 0.0;
+@@ -160,6 +162,55 @@
+         if (!error)
+             error = CKTunsetup(ckt);
+ 
++        /* call altermod and alter on device and model parameters assembled in
++           devtlist and modtlist (if using temper) AFTER CKTunsetup restores RCR! */
++        if (!error)
++            inp_evaluate_temper(ft_curckt);
++
++#ifdef KLU
++        {
++            int rcr_has_tran = 0, rcr_has_other = 0, rcr_has_noise = 0, rcr_has_stop = 0;
++            for (job = task->jobs; job; job = job->JOBnextJob) {
++                if (job->JOBtype >= 0 && job->JOBtype < ANALmaxnum) {
++                    const char *aname = analInfo[job->JOBtype]->if_analysis.name;
++                    if (aname) {
++                        if (strcmp(aname, "TRAN") == 0)
++                            rcr_has_tran = 1;
++                        else if (strcmp(aname, "NOISE") == 0)
++                            rcr_has_noise = 1;
++                        else if (strcmp(aname, "options") != 0)
++                            rcr_has_other = 1;
++                    }
++                }
++            }
++            if (cp_getvar("savecurrents", CP_BOOL, NULL, 0))
++                rcr_has_stop = 1;
++            for (struct dbcomm *d = dbs; d && !rcr_has_stop; d = d->db_next) {
++                for (struct dbcomm *c = d; c; c = c->db_also) {
++                    if (c->db_type == DB_STOPAFTER || c->db_type == DB_STOPWHEN) {
++                        rcr_has_stop = 1;
++                        break;
++                    }
++                    if (c->db_type == DB_SAVE) {
++                        const char *n1 = c->db_nodename1;
++                        const char *n2 = c->db_nodename2;
++                        if ((n1 && n1[0] == '@' && (n1[1] == 'r' || n1[1] == 'R' || n1[1] == 'c' || n1[1] == 'C')) ||
++                            (n2 && n2[0] == '@' && (n2[1] == 'r' || n2[1] == 'R' || n2[1] == 'c' || n2[1] == 'C'))) {
++                            rcr_has_stop = 1;
++                            break;
++                        }
++                    }
++                }
++            }
++            if (rcr_has_noise)
++                ckt->CKTrcrAllow = -1;
++            else if (rcr_has_tran && !rcr_has_other && !rcr_has_stop)
++                ckt->CKTrcrAllow = 1;
++            else
++                ckt->CKTrcrAllow = 0;
++        }
++#endif
++
+         if (!error)
+             error = CKTsetup(ckt);
+ 
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/analysis/cktdump.c b/src/spicelib/analysis/cktdump.c
+--- a/src/spicelib/analysis/cktdump.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/analysis/cktdump.c	2026-12-26 14:29:54.702798896 +0900
+@@ -41,6 +41,26 @@
+     refData.rValue = ref;
+     valData.v.numValue = ckt->CKTmaxEqNum-1;
+     valData.v.vec.rVec = ckt->CKTrhsOld+1;
++#ifdef KLU
++    if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix) {
++        KLUmatrix *km = ckt->CKTmatrix->SMPkluMatrix;
++        if (km->CUDSS_rcr_n_stage1 > 0 || km->CUDSS_rcr_n_stage2 > 0) {
++            int nlen = ckt->CKTmaxEqNum;
++            if (km->CUDSS_rcr_dump_len < nlen) {
++                double *nb = (double *) realloc(km->CUDSS_rcr_dump_buf, (size_t) nlen * sizeof(double));
++                if (nb) {
++                    km->CUDSS_rcr_dump_buf = nb;
++                    km->CUDSS_rcr_dump_len = nlen;
++                }
++            }
++            if (km->CUDSS_rcr_dump_buf && km->CUDSS_rcr_dump_len >= nlen) {
++                memcpy(km->CUDSS_rcr_dump_buf, ckt->CKTrhsOld, (size_t) nlen * sizeof(double));
++                SMPexpandRcrNodes(km, km->CUDSS_rcr_dump_buf, nlen);
++                valData.v.vec.rVec = km->CUDSS_rcr_dump_buf + 1;
++            }
++        }
++    }
++#endif
+     SPfrontEnd->OUTpData (plot, &refData, &valData);
+ 
+ #ifdef CIDER
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/analysis/cktic.c b/src/spicelib/analysis/cktic.c
+--- a/src/spicelib/analysis/cktic.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/analysis/cktic.c	2026-12-26 15:00:00.742379602 +0900
+@@ -19,6 +19,10 @@
+     CKTnode *node;
+ 
+     size = SMPmatSize(ckt->CKTmatrix);
++#ifdef KLU
++    if (ckt->CKTkluMODE && (ckt->CKTmaxEqNum - 1) > size)
++        size = ckt->CKTmaxEqNum - 1;
++#endif
+     for (i=0;i<=size;i++) {
+         ckt->CKTrhs[i]=0;
+     }
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/analysis/cktload.c b/src/spicelib/analysis/cktload.c
+--- a/src/spicelib/analysis/cktload.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/analysis/cktload.c	2026-12-26 13:57:05.847145013 +0900
 @@ -17,6 +17,51 @@
  #include "ngspice/cktdefs.h"
  #include "ngspice/devdefs.h"
@@ -2269,10 +2798,12 @@
  // #define PER_DEVICE_STATS
  int
  CKTload(CKTcircuit *ckt)
-@@ -59,16 +135,328 @@
+@@ -59,16 +135,340 @@
  
      startTime = SPfrontEnd->IFseconds();
      size = SMPmatSize(ckt->CKTmatrix);
+-    for (i = 0; i <= size; i++) {
++    int rhs_size = (ckt->CKTmaxEqNum - 1 > size) ? (ckt->CKTmaxEqNum - 1) : size;
 +
 +#if defined(KLU) && defined(NGSPICE_CUDSS)
 +    if (ngspice_cudss_t1_enabled() &&
@@ -2293,14 +2824,17 @@
 +            }
 +            int res_id = -1, cap_id = -1, b4v5_id = -1, b4_id = -1;
 +            int pred_all_rhsold = 1;
++            int need_pred_state_copy = 0;
 +            for (i = 0; i < DEVmaxnum; i++) {
 +                if (DEVices[i] && ckt->CKThead[i] && DEVices[i]->DEVpublic.name) {
 +                    const char *dname = DEVices[i]->DEVpublic.name;
 +                    if (strcmp(dname, "Resistor") == 0) res_id = i;
 +                    else if (strcmp(dname, "Capacitor") == 0) cap_id = i;
 +                    else if (strcmp(dname, "BSIM4v5") == 0) b4v5_id = i;
-+                    else if (strcmp(dname, "BSIM4") == 0) b4_id = i;
-+                    else if (strcmp(dname, "Inductor") != 0 &&
++                    else if (strcmp(dname, "BSIM4") == 0) {
++                        b4_id = i;
++                        need_pred_state_copy = 1;
++                    } else if (strcmp(dname, "Inductor") != 0 &&
 +                             strcmp(dname, "Mutual") != 0 &&
 +                             strcmp(dname, "Vsource") != 0 &&
 +                             strcmp(dname, "Isource") != 0 &&
@@ -2316,7 +2850,14 @@
 +                        /* Device may use SPICE3 DEVpred() secant extrapolation on MODEINITPRED
 +                         * instead of CKTrhsOld -> restrict Chord on MODEINITPRED. */
 +                        pred_all_rhsold = 0;
++                        need_pred_state_copy = 1;
 +                    }
++#ifdef OSDI
++                    else if (DEVices[i]->DEVpublic.registry_entry != NULL) {
++                        /* OSDI $limit reads CKTstate0 on MODEINITPRED -> keep CKTstate1->0 seed */
++                        need_pred_state_copy = 1;
++                    }
++#endif
 +                }
 +            }
 +            size_t nz = (size_t) km->KLUmatrixNZ;
@@ -2358,6 +2899,7 @@
 +                    km->CUDSS_t1_res_id = res_id;
 +                    km->CUDSS_t1_cap_id = cap_id;
 +                    km->CUDSS_pred_all_rhsold = pred_all_rhsold;
++                    km->CUDSS_need_pred_state_copy = need_pred_state_copy;
 +                    km->CUDSS_t1_temp   = ckt->CKTtemp;
 +                    km->CUDSS_t1_gen    = ngspice_ckt_cache_gen();
 +                    km->CUDSS_t1_ready  = 1;
@@ -2403,7 +2945,7 @@
 +#ifdef USE_OMP
 +                    /* Tier L0-B: Build lock-free parallel CSR-target MOS gather table */
 +                    if (ngspice_cudss_t1_mosgather_enabled() && (b4v5_id >= 0 || b4_id >= 0)) {
-+                        if (cudss_klu_t1_mos_gather_begin(km, size) == 0) {
++                        if (cudss_klu_t1_mos_gather_begin(km, rhs_size) == 0) {
 +                            if (b4v5_id >= 0 && ckt->CKThead[b4v5_id])
 +                                BSIM4v5_t1_collect_stamps(ckt->CKThead[b4v5_id], km);
 +                            if (b4_id >= 0 && ckt->CKThead[b4_id])
@@ -2424,7 +2966,7 @@
 +            if (prof) cktload_prof_t1_calls++;
 +            /* O(1) pointer check: keep CKTrhs/CKTrhsOld pinned only during DCtran (re-pins on resume) */
 +            if (km->CUDSS_in_dctran && km->CUDSS_t1_ident_map && ckt->CKTrhs && ckt->CKTrhsOld) {
-+                cudss_klu_t1_register_rhs(km, ckt->CKTrhs, ckt->CKTrhsOld, size + 1);
++                cudss_klu_t1_register_rhs(km, ckt->CKTrhs, ckt->CKTrhsOld, rhs_size + 1);
 +            }
 +            int use_gpucap = 0;
 +            int b4v5_gid = -1, b4_gid = -1;
@@ -2458,7 +3000,7 @@
 +            if (prof) cktload_prof_t1_pre += (tp1 - tp0);
 +
 +            /* Fast T1-1 / L0-B transient load: zero RHS + ONLY non-MOS NL CSC slots! */
-+            memset(ckt->CKTrhs, 0, (size_t) (size + 1) * sizeof(double));
++            memset(ckt->CKTrhs, 0, (size_t) (rhs_size + 1) * sizeof(double));
 +            cudss_klu_t1_zero_nl(km);
 +            if (prof) cktload_prof_t1_zero += (cktload_wall_s() - tp1);
 +
@@ -2583,7 +3125,7 @@
 +    int prof_cpu = cktload_prof_active();
 +    double tpc0 = prof_cpu ? cktload_wall_s() : 0.0;
 +    if (prof_cpu) cktload_prof_cpu_calls++;
-     for (i = 0; i <= size; i++) {
++    for (i = 0; i <= rhs_size; i++) {
          ckt->CKTrhs[i] = 0;
      }
      SMPclear(ckt->CKTmatrix);
@@ -2598,7 +3140,7 @@
  #ifdef PER_DEVICE_STATS
              td0 = SPfrontEnd->IFseconds();
  #endif
-@@ -77,6 +465,11 @@
+@@ -77,6 +477,11 @@
              ckt->CKTstat->devTimes[i] += SPfrontEnd->IFseconds() - td0;
              ckt->CKTstat->devCounts[i]++;
  #endif
@@ -2610,14 +3152,18 @@
              if (ckt->CKTnoncon)
                  ckt->CKTtroubleNode = 0;
  #ifdef STEPDEBUG
---- a/src/spicelib/analysis/cktsetup.c
-+++ b/src/spicelib/analysis/cktsetup.c
-@@ -25,6 +25,103 @@
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/analysis/cktsetup.c b/src/spicelib/analysis/cktsetup.c
+--- a/src/spicelib/analysis/cktsetup.c	2026-08-10 22:27:32.000000000 +0900
++++ b/src/spicelib/analysis/cktsetup.c	2026-12-26 15:00:01.073375870 +0900
+@@ -25,6 +25,106 @@
  #include "ngspice/cpextern.h"
  #endif
  
 +#include <stdlib.h>
 +#include <ctype.h>
++#ifdef KLU
++#include "cudss_rcr.h"
++#endif
 +
 +static unsigned long long g_ngspice_ckt_cache_gen = 1;
 +
@@ -2716,7 +3262,7 @@
  #define CKALLOC(var,size,type) \
      if(size && ((var = TMALLOC(type, size)) == NULL)){\
              return(E_NOMEM);\
-@@ -78,6 +175,8 @@
+@@ -78,6 +178,8 @@
      if (ckt->CKTisSetup)
          return E_NOCHANGE;
  
@@ -2725,9 +3271,29 @@
      error = NIinit(ckt);
      if (error) 
          return(error);
-@@ -110,11 +209,26 @@
+@@ -108,22 +210,70 @@
+      */
+     ckt->prev_CKTlastNode = ckt->CKTlastNode;
  
++    /* v0.9: Run non-(Resistor, Capacitor) DEVsetup first so KLU COO records every
++     * active/source/behavioral/OSDI/XSPICE node before optional in-memory RCR condensation. */
++    int rcr_res_id = -1, rcr_cap_id = -1;
++    unsigned char *rcr_elim_mask = NULL;
++    int rcr_max_eq = 0;
++    NG_IGNORE(rcr_max_eq);
++#ifdef KLU
++    if (matrix->CKTkluMODE && matrix->SMPkluMatrix) {
++        for (i = 0; i < DEVmaxnum; i++) {
++            if (DEVices[i] && DEVices[i]->DEVsetup && DEVices[i]->DEVpublic.name) {
++                const char *dname = DEVices[i]->DEVpublic.name;
++                if (strcmp(dname, "Resistor") == 0) rcr_res_id = i;
++                else if (strcmp(dname, "Capacitor") == 0) rcr_cap_id = i;
++            }
++        }
++    }
++#endif
      for (i=0;i<DEVmaxnum;i++) {
++        if (i == rcr_res_id || i == rcr_cap_id) continue;
          if ( DEVices[i] && DEVices[i]->DEVsetup && ckt->CKThead[i] ) {
 +#ifdef KLU
 +            if (matrix->CKTkluMODE && matrix->SMPkluMatrix) {
@@ -2746,13 +3312,39 @@
          }
      }
 +#ifdef KLU
-+    if (matrix->CKTkluMODE && matrix->SMPkluMatrix)
++    if (matrix->CKTkluMODE && matrix->SMPkluMatrix && (rcr_res_id >= 0 || rcr_cap_id >= 0)) {
++        if (rcr_res_id >= 0) {
++            cudss_rcr_condense_in_setup(ckt, matrix->SMPkluMatrix, rcr_res_id, rcr_cap_id,
++                                        &rcr_elim_mask, &rcr_max_eq);
++        }
++        int rc_ids[2] = { rcr_res_id, rcr_cap_id };
++        for (int ri = 0; ri < 2; ++ri) {
++            int did = rc_ids[ri];
++            if (did >= 0 && DEVices[did] && DEVices[did]->DEVsetup && ckt->CKThead[did]) {
++                matrix->SMPkluMatrix->KLUcurrentDevIsLinearRC = 1;
++                error = DEVices[did]->DEVsetup (matrix, ckt->CKThead[did], ckt, &ckt->CKTnumStates);
++                if (error) { free(rcr_elim_mask); return(error); }
++            }
++        }
 +        matrix->SMPkluMatrix->KLUcurrentDevIsLinearRC = 0;
++    }
 +#endif
  
  #ifdef XSPICE
    /* gtri - begin - Setup for adding rshunt option resistors */
-@@ -137,6 +251,10 @@
+ 
+     if(ckt->enh->rshunt_data.enabled) {
+ 
+-        /* Count number of voltage nodes in circuit */
++        /* Count number of active (non-eliminated) voltage nodes in circuit */
+         for(num_nodes = 0, node = ckt->CKTnodes; node; node = node->next)
+-            if((node->type == SP_VOLTAGE) && (node->number != 0))
++            if((node->type == SP_VOLTAGE) && (node->number != 0) &&
++               !(rcr_elim_mask && node->number < rcr_max_eq && rcr_elim_mask[node->number]))
+                 num_nodes++;
+ 
+         /* Allocate space for the matrix diagonal data */
+@@ -137,13 +287,22 @@
          ckt->enh->rshunt_data.num_nodes = num_nodes;
  
          /* Get/create matrix diagonal entry following what RESsetup does */
@@ -2761,9 +3353,11 @@
 +            matrix->SMPkluMatrix->KLUcurrentDevIsLinearRC = 1;
 +#endif
          for(i = 0, node = ckt->CKTnodes; node; node = node->next) {
-             if((node->type == SP_VOLTAGE) && (node->number != 0)) {
+-            if((node->type == SP_VOLTAGE) && (node->number != 0)) {
++            if((node->type == SP_VOLTAGE) && (node->number != 0) &&
++               !(rcr_elim_mask && node->number < rcr_max_eq && rcr_elim_mask[node->number])) {
                  ckt->enh->rshunt_data.diag[i] =
-@@ -144,6 +262,10 @@
+                       SMPmakeElt(matrix,node->number,node->number);
                  i++;
              }
          }
@@ -2774,17 +3368,45 @@
      }
  
      /* gtri - end - Setup for adding rshunt option resistors */
-@@ -245,6 +367,8 @@
+@@ -167,7 +326,8 @@
+             BindStruct = ckt->CKTmatrix->SMPkluMatrix->KLUmatrixBindStructCOO ;
+             nz = (size_t)ckt->CKTmatrix->SMPkluMatrix->KLUmatrixLinkedListNZ ;
+             for(i = 0, node = ckt->CKTnodes; node; node = node->next) {
+-                if((node->type == SP_VOLTAGE) && (node->number != 0)) {
++                if((node->type == SP_VOLTAGE) && (node->number != 0) &&
++                   !(rcr_elim_mask && node->number < rcr_max_eq && rcr_elim_mask[node->number])) {
+                     BindNode.COO = ckt->enh->rshunt_data.diag [i] ;
+                     BindNode.CSC = NULL ;
+                     BindNode.CSC_Complex = NULL ;
+@@ -189,6 +349,7 @@
+     }
+ #endif
+ 
++    free(rcr_elim_mask);
+     for(i=0;i<=MAX(2,ckt->CKTmaxOrder)+1;i++) { /* dctran needs 3 states as minimum */
+         CKALLOC(ckt->CKTstates[i],ckt->CKTnumStates,double);
+     }
+@@ -245,6 +406,17 @@
      ckt->prev_CKTlastNode = NULL;
  
      ckt->CKTisSetup = 0;
++#ifdef KLU
++    if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix) {
++        KLUmatrix *km_u = ckt->CKTmatrix->SMPkluMatrix;
++        if (km_u->CUDSS_rcr_state && km_u->CUDSS_rcr_restore) {
++            km_u->CUDSS_rcr_restore(km_u->CUDSS_rcr_state);
++            km_u->CUDSS_rcr_restore = NULL;
++        }
++    }
++#endif
 +    FREE(ckt->CKTnodeIsVolt);
 +    ckt->CKTnodeIsVoltSize = 0;
      if(error) return(error);
  
      NIdestroy(ckt);
---- a/src/spicelib/analysis/ckttemp.c
-+++ b/src/spicelib/analysis/ckttemp.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/analysis/ckttemp.c b/src/spicelib/analysis/ckttemp.c
+--- a/src/spicelib/analysis/ckttemp.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/analysis/ckttemp.c	2026-12-25 08:15:14.102828676 +0900
 @@ -24,6 +24,7 @@
      int i;
  
@@ -2793,8 +3415,9 @@
  
      for (i=0;i<DEVmaxnum;i++) {
          if ( DEVices[i] && DEVices[i]->DEVtemperature && ckt->CKThead[i] ) {
---- a/src/spicelib/analysis/cktterr.c
-+++ b/src/spicelib/analysis/cktterr.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/analysis/cktterr.c b/src/spicelib/analysis/cktterr.c
+--- a/src/spicelib/analysis/cktterr.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/analysis/cktterr.c	2026-12-25 08:17:45.233110096 +0900
 @@ -38,41 +38,67 @@
              MAX( fabs(ckt->CKTstate0[ccap]), fabs(ckt->CKTstate1[ccap]));
              
@@ -2895,8 +3518,845 @@
      }
      *timeStep = MIN(*timeStep,del);
      return;
---- a/src/spicelib/analysis/dctran.c
-+++ b/src/spicelib/analysis/dctran.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/analysis/cudss_rcr.h b/src/spicelib/analysis/cudss_rcr.h
+--- a/src/spicelib/analysis/cudss_rcr.h	1970-01-01 09:00:00.000000000 +0900
++++ b/src/spicelib/analysis/cudss_rcr.h	2026-12-26 15:18:00.736197245 +0900
+@@ -0,0 +1,832 @@
++/*
++ * v0.9 In-Memory Setup-Time DC-Exact Elmore-Bounded Passive RC Condensation
++ * (Optional Path-Bounded Short-R + Dynamic Min-Heap Charge-Conserving 1st-Order TICER)
++ * for large post-layout R+C+CC PEX networks.
++ *
++ * Included exclusively by cktsetup.c under #ifdef KLU.
++ *
++ * Guarantees:
++ *   - 100% disabled when NGSPICE_CUDSS=0, non-CUDA build, preset=conservative, N < MIN_N,
++ *     non-.tran analyses (.ac, .noise, .op, .dc, .pz, .sens, ...), or active `stop` breakpoints
++ *   - Default moderate preset uses r_short=0 (100% DC-exact conductance & power-rail IR drop)
++ *   - Never merges two protected nodes (active devices, sources, behavioral/OSDI/XSPICE,
++ *     non-plain R/C, GND, .ic/.nodeset, current branches)
++ *   - Elmore distributed-segment guard (0.5 * c_seg / g_new <= tau_max) prevents chain snowballing
++ *   - Zero-fill-in guard (add_r <= dg) prevents 3D-mesh nnz growth
++ *   - Conserves total nodal capacitance exactly (1st-order TICER charge redistribution)
++ *   - Pool-bounded: E_r <= N_res_in and E_c <= N_cap_in mathematically (zero new device allocs)
++ *   - Full lossless restore in CKTunsetup() (and before `alter`) plus non-mutating reverse-order
++ *     node voltage reconstruction in CKTdump() / CKTacDump()
++ */
++
++#ifndef NGSPICE_CUDSS_RCR_H
++#define NGSPICE_CUDSS_RCR_H
++
++#ifdef KLU
++
++#include <stdlib.h>
++#include <stdio.h>
++#include <string.h>
++#include <math.h>
++#include "ngspice/gendefs.h"
++#ifdef XSPICE
++#include "ngspice/mifdefs.h"
++#endif
++
++extern int  RES_rcr_collect(GENmodel *inModel, CKTcircuit *ckt, unsigned char *prot, int max_eq,
++                            CudssRcrElem **out_arr, int *out_cnt);
++extern void RES_rcr_apply(const CudssRcrElem *arr, int cnt,
++                          const int *u_out, const int *v_out, const double *r_out, int n_out);
++extern void RES_rcr_restore(const CudssRcrElem *arr, int cnt);
++
++extern int  CAP_rcr_collect(GENmodel *inModel, CKTcircuit *ckt, unsigned char *prot, int max_eq,
++                            CudssRcrElem **out_arr, int *out_cnt);
++extern void CAP_rcr_apply(const CudssRcrElem *arr, int cnt,
++                          const int *u_out, const int *v_out, const double *c_out, int n_out);
++extern void CAP_rcr_restore(const CudssRcrElem *arr, int cnt);
++
++#ifdef NGSPICE_CUDSS
++extern int cudss_klu_has_gpu(void);
++#endif
++
++typedef struct {
++    CudssRcrElem *r_arr;
++    int r_cnt;
++    CudssRcrElem *c_arr;
++    int c_cnt;
++} CudssRcrUndo;
++
++static void cudss_rcr_undo_restore(void *ptr)
++{
++    CudssRcrUndo *u = (CudssRcrUndo *) ptr;
++    if (!u) return;
++    if (u->r_arr && u->r_cnt > 0) RES_rcr_restore(u->r_arr, u->r_cnt);
++    if (u->c_arr && u->c_cnt > 0) CAP_rcr_restore(u->c_arr, u->c_cnt);
++}
++
++static void cudss_rcr_undo_free(void *ptr)
++{
++    CudssRcrUndo *u = (CudssRcrUndo *) ptr;
++    if (!u) return;
++    free(u->r_arr);
++    free(u->c_arr);
++    free(u);
++}
++
++typedef struct {
++    int *nbr;
++    double *val;
++    double *cseg; /* lumped segment capacitance for G edges (NULL for C) */
++    int len;
++    int cap;
++} RcrAdj;
++
++static int rcr_adj_find(const RcrAdj *a, int v)
++{
++    for (int i = 0; i < a->len; ++i)
++        if (a->nbr[i] == v) return i;
++    return -1;
++}
++
++static int rcr_adj_has(const RcrAdj *a, int v)
++{
++    return (rcr_adj_find(a, v) >= 0) ? 1 : 0;
++}
++
++/* Returns 1 if a new edge was inserted, 0 if merged into existing, -1 on OOM */
++static int rcr_adj_add_g(RcrAdj *a, int v, double g, double cseg)
++{
++    for (int i = 0; i < a->len; ++i) {
++        if (a->nbr[i] == v) {
++            a->val[i] += g;
++            a->cseg[i] += cseg;
++            return 0;
++        }
++    }
++    if (a->len >= a->cap) {
++        int nc = (a->cap == 0) ? 4 : (a->cap * 2);
++        int *nn = (int *) realloc(a->nbr, (size_t) nc * sizeof(int));
++        if (!nn) return -1;
++        a->nbr = nn;
++        double *nv = (double *) realloc(a->val, (size_t) nc * sizeof(double));
++        if (!nv) return -1;
++        a->val = nv;
++        double *ns = (double *) realloc(a->cseg, (size_t) nc * sizeof(double));
++        if (!ns) return -1;
++        a->cseg = ns;
++        a->cap = nc;
++    }
++    a->nbr[a->len]  = v;
++    a->val[a->len]  = g;
++    a->cseg[a->len] = cseg;
++    a->len++;
++    return 1;
++}
++
++static int rcr_adj_add_c(RcrAdj *a, int v, double w)
++{
++    for (int i = 0; i < a->len; ++i) {
++        if (a->nbr[i] == v) {
++            a->val[i] += w;
++            return 0;
++        }
++    }
++    if (a->len >= a->cap) {
++        int nc = (a->cap == 0) ? 4 : (a->cap * 2);
++        int *nn = (int *) realloc(a->nbr, (size_t) nc * sizeof(int));
++        if (!nn) return -1;
++        a->nbr = nn;
++        double *nv = (double *) realloc(a->val, (size_t) nc * sizeof(double));
++        if (!nv) return -1;
++        a->val = nv;
++        a->cap = nc;
++    }
++    a->nbr[a->len] = v;
++    a->val[a->len] = w;
++    a->len++;
++    return 1;
++}
++
++static void rcr_adj_remove(RcrAdj *a, int v)
++{
++    for (int i = 0; i < a->len; ++i) {
++        if (a->nbr[i] == v) {
++            a->len--;
++            a->nbr[i] = a->nbr[a->len];
++            a->val[i] = a->val[a->len];
++            if (a->cseg) a->cseg[i] = a->cseg[a->len];
++            return;
++        }
++    }
++}
++
++static const CudssRcrElem *g_rcr_sort_arr = NULL;
++static int rcr_cmp_res_idx(const void *pa, const void *pb)
++{
++    int ia = *(const int *) pa;
++    int ib = *(const int *) pb;
++    double va = g_rcr_sort_arr[ia].val;
++    double vb = g_rcr_sort_arr[ib].val;
++    if (va < vb) return -1;
++    if (va > vb) return 1;
++    return (ia < ib) ? -1 : ((ia > ib) ? 1 : 0);
++}
++
++typedef struct {
++    int deg;
++    int node;
++    double tau;
++} RcrCand;
++
++static inline int rcr_cand_less(const RcrCand *a, const RcrCand *b)
++{
++    if (a->deg != b->deg) return a->deg < b->deg;
++    if (a->tau != b->tau) return a->tau < b->tau;
++    return a->node < b->node;
++}
++
++typedef struct {
++    RcrCand *data;
++    int len;
++    int cap;
++} RcrHeap;
++
++static int rcr_heap_push(RcrHeap *h, RcrCand item)
++{
++    if (h->len >= h->cap) {
++        int nc = (h->cap == 0) ? 1024 : (h->cap * 2);
++        RcrCand *nd = (RcrCand *) realloc(h->data, (size_t) nc * sizeof(RcrCand));
++        if (!nd) return -1;
++        h->data = nd;
++        h->cap = nc;
++    }
++    int i = h->len++;
++    h->data[i] = item;
++    while (i > 0) {
++        int p = (i - 1) >> 1;
++        if (!rcr_cand_less(&h->data[i], &h->data[p])) break;
++        RcrCand tmp = h->data[i];
++        h->data[i] = h->data[p];
++        h->data[p] = tmp;
++        i = p;
++    }
++    return 0;
++}
++
++static RcrCand rcr_heap_pop(RcrHeap *h)
++{
++    RcrCand top = h->data[0];
++    h->len--;
++    if (h->len > 0) {
++        h->data[0] = h->data[h->len];
++        int i = 0;
++        for (;;) {
++            int l = 2 * i + 1;
++            int r = l + 1;
++            int s = i;
++            if (l < h->len && rcr_cand_less(&h->data[l], &h->data[s])) s = l;
++            if (r < h->len && rcr_cand_less(&h->data[r], &h->data[s])) s = r;
++            if (s == i) break;
++            RcrCand tmp = h->data[i];
++            h->data[i] = h->data[s];
++            h->data[s] = tmp;
++            i = s;
++        }
++    }
++    return top;
++}
++
++static int rcr_uf_find(int *parent, int x)
++{
++    int root = x;
++    while (parent[root] != root) root = parent[root];
++    while (parent[x] != root) {
++        int nxt = parent[x];
++        parent[x] = root;
++        x = nxt;
++    }
++    return root;
++}
++
++static int cudss_rcr_should_enable(
++    CKTcircuit *ckt, double *out_rshort, double *out_rpath,
++    double *out_tau_s, int *out_maxdeg, int *out_zerofill)
++{
++    /* Only condense on pure .tran runs without stop breakpoints or @r/@c saves
++     * (never on .ac, .noise, .dc, .op, .tf, .pz, .sens, or interactive stop). */
++    if (ckt->CKTrcrAllow <= 0) return 0;
++
++    const char *e_rcr = getenv("NGSPICE_CUDSS_RCR");
++    int preset = ngspice_cudss_preset();
++    int min_n = 5000;
++    const char *e_mn = getenv("NGSPICE_CUDSS_MIN_N");
++    if (e_mn && e_mn[0] != '\0') min_n = atoi(e_mn);
++
++    int enabled = 0;
++    if (e_rcr && e_rcr[0] != '\0') {
++        enabled = (atoi(e_rcr) != 0) ? 1 : 0;
++    } else {
++#ifdef NGSPICE_CUDSS
++        const char *e_en = getenv("NGSPICE_CUDSS");
++        int cudss_on = (e_en && e_en[0] != '\0') ? (atoi(e_en) != 0) : 1;
++        if (cudss_on && preset >= 1 && ckt->CKTrcrAllow == 1 &&
++            ckt->CKTmaxEqNum >= min_n && cudss_klu_has_gpu())
++            enabled = 1;
++#endif
++    }
++    if (!enabled) return 0;
++
++    /* Default moderate: r_short=0 (100% DC-exact power-rail IR drop!), tau=0.5ps, maxdeg=6, zerofill=1.
++     * Default liberal:  r_short=0.02 Ohm (<=20 mOhm numerical via stubs only), tau=1.0ps, maxdeg=6. */
++    double rshort = (preset >= 2) ? 0.02 : 0.0;
++    double rpath  = (preset >= 2) ? 0.05 : 0.0;
++    double tau_ps = (preset >= 2) ? 1.0  : 0.5;
++    int maxdeg    = 6;
++    int zerofill  = 1;
++
++    const char *e_rs = getenv("NGSPICE_CUDSS_RCR_RSHORT");
++    if (e_rs && e_rs[0] != '\0') rshort = atof(e_rs);
++    const char *e_rp = getenv("NGSPICE_CUDSS_RCR_RPATH");
++    if (e_rp && e_rp[0] != '\0') rpath = atof(e_rp);
++    const char *e_tp = getenv("NGSPICE_CUDSS_RCR_TAU_PS");
++    if (e_tp && e_tp[0] != '\0') tau_ps = atof(e_tp);
++    const char *e_md = getenv("NGSPICE_CUDSS_RCR_MAXDEG");
++    if (e_md && e_md[0] != '\0') maxdeg = atoi(e_md);
++    const char *e_zf = getenv("NGSPICE_CUDSS_RCR_ZEROFILL");
++    if (e_zf && e_zf[0] != '\0') zerofill = (atoi(e_zf) != 0) ? 1 : 0;
++    if (maxdeg > 6) maxdeg = 6;
++    if (maxdeg < 0) maxdeg = 0;
++
++    if (rshort <= 0.0 && tau_ps <= 0.0) return 0;
++    *out_rshort   = rshort;
++    *out_rpath    = rpath;
++    *out_tau_s    = (tau_ps > 0.0) ? (tau_ps * 1.0e-12) : 0.0;
++    *out_maxdeg   = maxdeg;
++    *out_zerofill = zerofill;
++    return 1;
++}
++
++static int rcr_try_push_cand(
++    RcrHeap *heap, int u, int max_eq, int max_deg, double tau_max,
++    const unsigned char *prot_c, const unsigned char *elim,
++    const RcrAdj *G, const RcrAdj *C, const double *tail_tau)
++{
++    if (u <= 0 || u >= max_eq || prot_c[u] || elim[u]) return 0;
++    int dg = G[u].len;
++    if (dg < 1 || dg > max_deg) return 0;
++    double g_tot = 0.0, c_tot = 0.0;
++    for (int i = 0; i < dg; ++i) g_tot += G[u].val[i];
++    if (g_tot <= 0.0) return 0;
++    for (int i = 0; i < C[u].len; ++i) c_tot += C[u].val[i];
++    double tau = tail_tau[u] + ((dg == 1) ? ((c_tot + 0.5 * G[u].cseg[0]) / g_tot) : (c_tot / g_tot));
++    if (tau <= tau_max) {
++        RcrCand c;
++        c.deg = dg;
++        c.node = u;
++        c.tau = tau;
++        return rcr_heap_push(heap, c);
++    }
++    return 0;
++}
++
++/*
++ * Run in-memory passive RCR condensation after all non-(R, C) DEVsetup() calls
++ * and BEFORE RESsetup() / CAPsetup() / rshunt / SMPconvertCOOtoCSC().
++ * Populates *out_elim_mask (caller frees) of size max_eq with 1 for eliminated nodes.
++ */
++static void cudss_rcr_condense_in_setup(
++    CKTcircuit *ckt, KLUmatrix *km, int res_id, int cap_id,
++    unsigned char **out_elim_mask, int *out_max_eq)
++{
++    *out_elim_mask = NULL;
++    *out_max_eq = 0;
++    if (!ckt || !km || res_id < 0 || !ckt->CKThead[res_id]) return;
++
++    double r_short = 0.0, r_path_max = 0.0, tau_max = 0.0;
++    int max_deg = 6, zero_fill = 1;
++    if (!cudss_rcr_should_enable(ckt, &r_short, &r_path_max, &tau_max, &max_deg, &zero_fill))
++        return;
++
++    int max_eq = ckt->CKTmaxEqNum + 1;
++    for (CKTnode *nd = ckt->CKTnodes; nd; nd = nd->next) {
++        if (nd->number + 1 > max_eq) max_eq = nd->number + 1;
++    }
++    if (max_eq <= 2) return;
++
++    unsigned char *prot = (unsigned char *) calloc((size_t) max_eq, 1);
++    unsigned char *elim = (unsigned char *) calloc((size_t) max_eq, 1);
++    if (!prot || !elim) {
++        free(prot); free(elim);
++        return;
++    }
++    prot[0] = 1; /* Ground is always protected */
++
++    /* 1. Protect EVERY node touched by ANY non-(Resistor, Capacitor) device:
++     *    (a) All COO entries already stamped by non-(R,C) DEVsetup() calls, PLUS
++     *    (b) Explicit instance terminal scan covering devices that stamp 0 COO entries or
++     *        omit control/sense ports during DEVsetup (ISRC, SW nc+/nc-, 0-var ASRC,
++     *        XSPICE MIF hybrid bridges, and Jacobian-free OSDI/Verilog-A ports). */
++    for (KluLinkedListCOO *e = km->KLUmatrixLinkedListCOO; e != NULL; e = e->next) {
++        int r1 = (int) e->row + 1;
++        int c1 = (int) e->col + 1;
++        if (r1 >= 0 && r1 < max_eq) prot[r1] = 1;
++        if (c1 >= 0 && c1 < max_eq) prot[c1] = 1;
++    }
++    for (int did = 0; did < DEVmaxnum; ++did) {
++        if (did == res_id || did == cap_id) continue;
++        if (!DEVices[did] || !ckt->CKThead[did]) continue;
++#ifdef XSPICE
++        if (DEVices[did]->DEVpublic.cm_func != NULL) {
++            for (struct MIFmodel *mm = (struct MIFmodel *) ckt->CKThead[did]; mm; mm = MIFnextModel(mm)) {
++                for (struct MIFinstance *mi = MIFinstances(mm); mi; mi = MIFnextInstance(mi)) {
++                    for (int ci = 0; ci < mi->num_conn; ++ci) {
++                        Mif_Conn_Data_t *cn = mi->conn ? mi->conn[ci] : NULL;
++                        if (!cn || cn->is_null || !cn->port) continue;
++                        for (int pi = 0; pi < cn->size; ++pi) {
++                            Mif_Port_Data_t *pt = cn->port[pi];
++                            if (!pt || pt->is_null) continue;
++                            if (pt->type == MIF_DIGITAL || pt->type == MIF_USER_DEFINED) continue;
++                            int pn = pt->smp_data.pos_node;
++                            int nn = pt->smp_data.neg_node;
++                            if (pn >= 0 && pn < max_eq) prot[pn] = 1;
++                            if (nn >= 0 && nn < max_eq) prot[nn] = 1;
++                        }
++                    }
++                }
++            }
++            continue;
++        }
++#endif
++        int nterms = (DEVices[did]->DEVpublic.terms != NULL) ? *(DEVices[did]->DEVpublic.terms) : 0;
++        if (nterms <= 0) continue;
++        for (GENmodel *gm = ckt->CKThead[did]; gm; gm = gm->GENnextModel) {
++            for (GENinstance *gi = gm->GENinstances; gi; gi = gi->GENnextInstance) {
++                int *nds = GENnode(gi);
++                for (int t = 0; t < nterms; ++t) {
++                    int nd = nds[t];
++                    if (nd < 0) break; /* optional unconnected port sentinel (e.g. OSDI) */
++                    if (nd < max_eq) prot[nd] = 1;
++                }
++            }
++        }
++    }
++    /* Protect nodes with .ic / .nodeset or non-voltage branch equations */
++    for (CKTnode *nd = ckt->CKTnodes; nd; nd = nd->next) {
++        if (nd->number >= 0 && nd->number < max_eq) {
++            if (nd->icGiven || nd->nsGiven || nd->type != SP_VOLTAGE)
++                prot[nd->number] = 1;
++        }
++    }
++
++    /* 2. Collect plain linear 2-terminal R and C pools (marking endpoints of non-plain R/C as prot) */
++    CudssRcrElem *r_arr = NULL, *c_arr = NULL;
++    int r_cnt = 0, c_cnt = 0;
++    if (RES_rcr_collect(ckt->CKThead[res_id], ckt, prot, max_eq, &r_arr, &r_cnt) != 0) {
++        free(prot); free(elim);
++        return;
++    }
++    if (cap_id >= 0 && ckt->CKThead[cap_id]) {
++        if (CAP_rcr_collect(ckt->CKThead[cap_id], ckt, prot, max_eq, &c_arr, &c_cnt) != 0) {
++            free(r_arr); free(prot); free(elim);
++            return;
++        }
++    }
++    if (r_cnt <= 0) {
++        free(r_arr); free(c_arr); free(prot); free(elim);
++        return;
++    }
++
++    /* 3. Stage 1 (Optional): Path-Bounded Short-R Union-Find Contraction (disabled when r_short=0) */
++    int *uf_parent = (int *) malloc((size_t) max_eq * sizeof(int));
++    double *uf_acc = (double *) calloc((size_t) max_eq, sizeof(double));
++    unsigned char *uf_prot = (unsigned char *) malloc((size_t) max_eq);
++    int *r_order = (r_short > 0.0) ? (int *) malloc((size_t) r_cnt * sizeof(int)) : NULL;
++    if (!uf_parent || !uf_acc || !uf_prot || (r_short > 0.0 && !r_order)) {
++        free(uf_parent); free(uf_acc); free(uf_prot); free(r_order);
++        free(r_arr); free(c_arr); free(prot); free(elim);
++        return;
++    }
++    for (int i = 0; i < max_eq; ++i) {
++        uf_parent[i] = i;
++        uf_prot[i] = prot[i];
++    }
++
++    int short_merged = 0;
++    if (r_short > 0.0) {
++        for (int i = 0; i < r_cnt; ++i) r_order[i] = i;
++        g_rcr_sort_arr = r_arr;
++        qsort(r_order, (size_t) r_cnt, sizeof(int), rcr_cmp_res_idx);
++        g_rcr_sort_arr = NULL;
++
++        for (int idx = 0; idx < r_cnt; ++idx) {
++            const CudssRcrElem *re = &r_arr[r_order[idx]];
++            if (re->val > r_short) break;
++            if (re->pos < 0 || re->pos >= max_eq || re->neg < 0 || re->neg >= max_eq) continue;
++            int r1 = rcr_uf_find(uf_parent, re->pos);
++            int r2 = rcr_uf_find(uf_parent, re->neg);
++            if (r1 == r2) continue;
++            if (uf_prot[r1] && uf_prot[r2]) continue;
++            double new_r = uf_acc[r1] + uf_acc[r2] + re->val;
++            if (r_path_max > 0.0 && new_r > r_path_max) continue;
++            if (uf_prot[r1]) {
++                uf_parent[r2] = r1;
++                uf_acc[r1] = new_r;
++            } else if (uf_prot[r2]) {
++                uf_parent[r1] = r2;
++                uf_acc[r2] = new_r;
++            } else {
++                uf_parent[r2] = r1;
++                uf_acc[r1] = new_r;
++            }
++            short_merged++;
++        }
++    }
++    free(r_order);
++    free(uf_acc);
++    free(uf_prot);
++
++    int *canon = (int *) malloc((size_t) max_eq * sizeof(int));
++    unsigned char *prot_c = (unsigned char *) calloc((size_t) max_eq, 1);
++    int *s1_src = (short_merged > 0) ? (int *) malloc((size_t) short_merged * sizeof(int)) : NULL;
++    int *s1_dst = (short_merged > 0) ? (int *) malloc((size_t) short_merged * sizeof(int)) : NULL;
++    int n_s1 = 0;
++    if (!canon || !prot_c || (short_merged > 0 && (!s1_src || !s1_dst))) {
++        free(canon); free(prot_c); free(s1_src); free(s1_dst);
++        free(uf_parent); free(r_arr); free(c_arr); free(prot); free(elim);
++        return;
++    }
++    for (int i = 0; i < max_eq; ++i) {
++        int rt = rcr_uf_find(uf_parent, i);
++        canon[i] = rt;
++        if (prot[i]) prot_c[rt] = 1;
++        if (i > 0 && rt != i) {
++            elim[i] = 1;
++            if (n_s1 < short_merged) {
++                s1_src[n_s1] = i;
++                s1_dst[n_s1] = rt;
++                n_s1++;
++            }
++        }
++    }
++    free(uf_parent);
++
++    /* 4. Build merged undirected adjacency graphs G and C on canonical nodes */
++    RcrAdj *G = (RcrAdj *) calloc((size_t) max_eq, sizeof(RcrAdj));
++    RcrAdj *C = (RcrAdj *) calloc((size_t) max_eq, sizeof(RcrAdj));
++    int oom = (!G || !C);
++    int cur_r_edges = 0, cur_c_edges = 0;
++
++    if (!oom) {
++        for (int k = 0; k < r_cnt; ++k) {
++            int u = canon[r_arr[k].pos];
++            int v = canon[r_arr[k].neg];
++            if (u == v || r_arr[k].val <= 0.0) continue;
++            double g = 1.0 / r_arr[k].val;
++            int a1 = rcr_adj_add_g(&G[u], v, g, 0.0);
++            int a2 = rcr_adj_add_g(&G[v], u, g, 0.0);
++            if (a1 < 0 || a2 < 0) { oom = 1; break; }
++            if (a1 == 1) cur_r_edges++;
++        }
++    }
++    if (!oom) {
++        for (int k = 0; k < c_cnt; ++k) {
++            int u = canon[c_arr[k].pos];
++            int v = canon[c_arr[k].neg];
++            if (u == v || c_arr[k].val <= 0.0) continue;
++            double cv = c_arr[k].val;
++            int a1 = rcr_adj_add_c(&C[u], v, cv);
++            int a2 = rcr_adj_add_c(&C[v], u, cv);
++            if (a1 < 0 || a2 < 0) { oom = 1; break; }
++            if (a1 == 1) cur_c_edges++;
++        }
++    }
++
++    /* 5. Stage 2: Dynamic Min-Heap Elmore-Bounded 1st-Order TICER (DC-Exact, Pool-Bounded) */
++    int ticer_elim = 0;
++    int *s2_node = NULL, *s2_ptr = NULL, *s2_nbr = NULL;
++    double *s2_w = NULL;
++    double *tail_tau = (double *) calloc((size_t) max_eq, sizeof(double));
++    int s2_cap = 0, s2_nz = 0, s2_nz_cap = 0;
++    if (!tail_tau) oom = 1;
++
++    if (!oom && tau_max > 0.0 && max_deg >= 1) {
++        RcrHeap heap = { NULL, 0, 0 };
++        for (int u = 1; u < max_eq && !oom; ++u) {
++            if (rcr_try_push_cand(&heap, u, max_eq, max_deg, tau_max, prot_c, elim, G, C, tail_tau) < 0)
++                oom = 1;
++        }
++        s2_cap = (heap.len > 1024) ? heap.len : 1024;
++        s2_nz_cap = s2_cap * 4 + 32;
++        s2_node = (int *) malloc((size_t) s2_cap * sizeof(int));
++        s2_ptr  = (int *) malloc((size_t) (s2_cap + 1) * sizeof(int));
++        s2_nbr  = (int *) malloc((size_t) s2_nz_cap * sizeof(int));
++        s2_w    = (double *) malloc((size_t) s2_nz_cap * sizeof(double));
++        if (!s2_node || !s2_ptr || !s2_nbr || !s2_w) oom = 1;
++
++        if (!oom) {
++            s2_ptr[0] = 0;
++            while (heap.len > 0 && !oom) {
++                RcrCand top = rcr_heap_pop(&heap);
++                int u = top.node;
++                if (prot_c[u] || elim[u]) continue;
++                int dg = G[u].len;
++                if (dg < 1 || dg > max_deg) continue;
++                int dc = C[u].len;
++                if (dc > max_deg + 2) continue;
++
++                double g_tot = 0.0, c_tot = 0.0;
++                for (int i = 0; i < dg; ++i) g_tot += G[u].val[i];
++                if (g_tot <= 0.0) continue;
++                for (int i = 0; i < dc; ++i) c_tot += C[u].val[i];
++                double tau_stub_new = 0.0;
++                if (dg == 1) {
++                    /* Cumulative exact Elmore guard for degree-1 open-ended RC stub peeling */
++                    tau_stub_new = tail_tau[u] + (c_tot + 0.5 * G[u].cseg[0]) / g_tot;
++                    if (tau_stub_new > tau_max) continue;
++                } else {
++                    if (tail_tau[u] + c_tot / g_tot > tau_max) continue;
++                }
++
++                /* Count distinct G U C neighbors <= max_deg + 2 */
++                int uniq[24], nu = 0;
++                for (int i = 0; i < dg && nu < 24; ++i) uniq[nu++] = G[u].nbr[i];
++                for (int i = 0; i < dc; ++i) {
++                    int v = C[u].nbr[i], found = 0;
++                    for (int j = 0; j < nu; ++j) if (uniq[j] == v) { found = 1; break; }
++                    if (!found && nu < 24) uniq[nu++] = v;
++                }
++                if (nu > max_deg + 2) continue;
++
++                double inv_g = 1.0 / g_tot;
++                /* Check Elmore distributed-segment snowball guard + zero-fill-in + R pool capacity */
++                int add_r = 0, elmore_bad = 0;
++                for (int i = 0; i < dg && !elmore_bad; ++i) {
++                    int a = G[u].nbr[i];
++                    double ga = G[u].val[i];
++                    double eca = G[u].cseg[i];
++                    for (int j = i + 1; j < dg; ++j) {
++                        int b = G[u].nbr[j];
++                        if (a == b) continue;
++                        int ex_idx = rcr_adj_find(&G[a], b);
++                        if (ex_idx < 0) add_r++;
++                        double gb = G[u].val[j];
++                        double dg_v = ga * gb * inv_g;
++                        double g_new = ((ex_idx >= 0) ? G[a].val[ex_idx] : 0.0) + dg_v;
++                        double w_ab = 4.0 * ga * gb * inv_g * inv_g;
++                        double c_seg_tot = ((ex_idx >= 0) ? G[a].cseg[ex_idx] : 0.0) + eca + G[u].cseg[j] + c_tot * w_ab;
++                        if (g_new > 0.0 && (tail_tau[u] + 0.5 * (c_seg_tot / g_new)) > tau_max) {
++                            elmore_bad = 1;
++                            break;
++                        }
++                    }
++                }
++                if (elmore_bad) continue;
++                if (zero_fill && add_r > dg) continue;
++                if (cur_r_edges + add_r - dg > r_cnt) continue;
++
++                /* Exact C pool capacity guard (deduplicated new C pairs) */
++                int add_c = 0;
++                int cp_a[64], cp_b[64], ncp = 0;
++                int cp_overflow = 0;
++                for (int i = 0; i < dc && !cp_overflow; ++i) {
++                    int a = C[u].nbr[i];
++                    for (int j = 0; j < dg; ++j) {
++                        int b = G[u].nbr[j];
++                        if (a == b) continue;
++                        int lo = (a < b) ? a : b, hi = (a < b) ? b : a;
++                        if (rcr_adj_has(&C[lo], hi)) continue;
++                        int dup = 0;
++                        for (int q = 0; q < ncp; ++q) {
++                            if (cp_a[q] == lo && cp_b[q] == hi) { dup = 1; break; }
++                        }
++                        if (!dup) {
++                            if (ncp >= 64) { cp_overflow = 1; break; }
++                            cp_a[ncp] = lo; cp_b[ncp] = hi; ncp++;
++                            add_c++;
++                        }
++                    }
++                }
++                if (cp_overflow || (cur_c_edges + add_c - dc > c_cnt)) continue;
++
++                /* Snapshot G[u] and C[u] onto stack */
++                int gn[8], cn[16];
++                double gv[8], ec_u[8], cv[16];
++                for (int i = 0; i < dg; ++i) {
++                    gn[i]   = G[u].nbr[i];
++                    gv[i]   = G[u].val[i];
++                    ec_u[i] = G[u].cseg[i];
++                }
++                for (int i = 0; i < dc; ++i) {
++                    cn[i] = C[u].nbr[i];
++                    cv[i] = C[u].val[i];
++                }
++
++                /* Grow reconstruction arrays dynamically if needed */
++                if (ticer_elim >= s2_cap) {
++                    int ncap = s2_cap * 2;
++                    int *nn = (int *) realloc(s2_node, (size_t) ncap * sizeof(int));
++                    int *np = (int *) realloc(s2_ptr,  (size_t) (ncap + 1) * sizeof(int));
++                    if (!nn || !np) { oom = 1; break; }
++                    s2_node = nn; s2_ptr = np; s2_cap = ncap;
++                }
++                if (s2_nz + dg > s2_nz_cap) {
++                    int ncap = (s2_nz_cap * 2) + dg;
++                    int *nn = (int *) realloc(s2_nbr, (size_t) ncap * sizeof(int));
++                    double *nw = (double *) realloc(s2_w, (size_t) ncap * sizeof(double));
++                    if (!nn || !nw) { oom = 1; break; }
++                    s2_nbr = nn; s2_w = nw; s2_nz_cap = ncap;
++                }
++                s2_node[ticer_elim] = u;
++                for (int i = 0; i < dg; ++i) {
++                    s2_nbr[s2_nz] = gn[i];
++                    s2_w[s2_nz]   = gv[i] * inv_g;
++                    s2_nz++;
++                }
++                ticer_elim++;
++                s2_ptr[ticer_elim] = s2_nz;
++
++                /* Remove u from neighbors */
++                for (int i = 0; i < dg; ++i) rcr_adj_remove(&G[gn[i]], u);
++                for (int i = 0; i < dc; ++i) rcr_adj_remove(&C[cn[i]], u);
++                G[u].len = 0;
++                C[u].len = 0;
++                cur_r_edges -= dg;
++                cur_c_edges -= dc;
++
++                /* 1) DC-Exact Conductance star-mesh: g_ab += g_a * g_b / G_tot + cseg propagation */
++                for (int i = 0; i < dg && !oom; ++i) {
++                    for (int j = i + 1; j < dg; ++j) {
++                        if (gn[i] == gn[j]) continue;
++                        double dg_v = gv[i] * gv[j] * inv_g;
++                        double w_ab = 4.0 * gv[i] * gv[j] * inv_g * inv_g;
++                        double c_seg = ec_u[i] + ec_u[j] + c_tot * w_ab;
++                        int a1 = rcr_adj_add_g(&G[gn[i]], gn[j], dg_v, c_seg);
++                        int a2 = rcr_adj_add_g(&G[gn[j]], gn[i], dg_v, c_seg);
++                        if (a1 < 0 || a2 < 0) { oom = 1; break; }
++                        if (a1 == 1) cur_r_edges++;
++                    }
++                }
++                /* 2) Exact 1st-order TICER charge-conserving C redistribution */
++                for (int i = 0; i < dc && !oom; ++i) {
++                    for (int j = 0; j < dg; ++j) {
++                        if (cn[i] == gn[j]) continue;
++                        double dc_v = cv[i] * gv[j] * inv_g;
++                        int a1 = rcr_adj_add_c(&C[cn[i]], gn[j], dc_v);
++                        int a2 = rcr_adj_add_c(&C[gn[j]], cn[i], dc_v);
++                        if (a1 < 0 || a2 < 0) { oom = 1; break; }
++                        if (a1 == 1) cur_c_edges++;
++                    }
++                }
++                elim[u] = 1;
++                if (dg == 1) {
++                    if (tau_stub_new > tail_tau[gn[0]]) tail_tau[gn[0]] = tau_stub_new;
++                } else if (tail_tau[u] > 0.0) {
++                    for (int i = 0; i < dg; ++i) {
++                        if (tail_tau[u] > tail_tau[gn[i]]) tail_tau[gn[i]] = tail_tau[u];
++                    }
++                }
++
++                /* Re-evaluate resistive neighbors whose degree or tau may have improved */
++                for (int i = 0; i < dg && !oom; ++i) {
++                    if (rcr_try_push_cand(&heap, gn[i], max_eq, max_deg, tau_max, prot_c, elim, G, C, tail_tau) < 0)
++                        oom = 1;
++                }
++            }
++        }
++        free(heap.data);
++    }
++
++    int total_elim = short_merged + ticer_elim;
++    if (!oom && total_elim > 0) {
++        int *ru = (int *) malloc((size_t) (r_cnt > 0 ? r_cnt : 1) * sizeof(int));
++        int *rv = (int *) malloc((size_t) (r_cnt > 0 ? r_cnt : 1) * sizeof(int));
++        double *rval = (double *) malloc((size_t) (r_cnt > 0 ? r_cnt : 1) * sizeof(double));
++        int *cu = (int *) malloc((size_t) (c_cnt > 0 ? c_cnt : 1) * sizeof(int));
++        int *cv = (int *) malloc((size_t) (c_cnt > 0 ? c_cnt : 1) * sizeof(int));
++        double *cval = (double *) malloc((size_t) (c_cnt > 0 ? c_cnt : 1) * sizeof(double));
++        CudssRcrUndo *undo = (CudssRcrUndo *) calloc(1, sizeof(CudssRcrUndo));
++
++        if (ru && rv && rval && cu && cv && cval && undo) {
++            int nr_out = 0, nc_out = 0;
++            for (int u = 0; u < max_eq; ++u) {
++                for (int i = 0; i < G[u].len; ++i) {
++                    int v = G[u].nbr[i];
++                    if (u < v && G[u].val[i] > 0.0) {
++                        if (nr_out < r_cnt) {
++                            ru[nr_out] = u;
++                            rv[nr_out] = v;
++                            rval[nr_out] = 1.0 / G[u].val[i];
++                            nr_out++;
++                        } else {
++                            oom = 1;
++                        }
++                    }
++                }
++                for (int i = 0; i < C[u].len; ++i) {
++                    int v = C[u].nbr[i];
++                    if (u < v && C[u].val[i] > 0.0) {
++                        if (nc_out < c_cnt) {
++                            cu[nc_out] = u;
++                            cv[nc_out] = v;
++                            cval[nc_out] = C[u].val[i];
++                            nc_out++;
++                        } else {
++                            oom = 1;
++                        }
++                    }
++                }
++            }
++            if (!oom) {
++                RES_rcr_apply(r_arr, r_cnt, ru, rv, rval, nr_out);
++                if (c_cnt > 0) CAP_rcr_apply(c_arr, c_cnt, cu, cv, cval, nc_out);
++
++                undo->r_arr = r_arr; undo->r_cnt = r_cnt;
++                undo->c_arr = c_arr; undo->c_cnt = c_cnt;
++                km->CUDSS_rcr_state   = undo;
++                km->CUDSS_rcr_restore = cudss_rcr_undo_restore;
++                km->CUDSS_rcr_free    = cudss_rcr_undo_free;
++                km->CUDSS_rcr_n_stage2 = ticer_elim;
++                km->CUDSS_rcr_s2_node  = (ticer_elim > 0) ? s2_node : NULL;
++                km->CUDSS_rcr_s2_ptr   = (ticer_elim > 0) ? s2_ptr  : NULL;
++                km->CUDSS_rcr_s2_nbr   = (ticer_elim > 0) ? s2_nbr  : NULL;
++                km->CUDSS_rcr_s2_w     = (ticer_elim > 0) ? s2_w    : NULL;
++                if (ticer_elim == 0) { free(s2_node); free(s2_ptr); free(s2_nbr); free(s2_w); }
++                km->CUDSS_rcr_n_stage1 = n_s1;
++                km->CUDSS_rcr_s1_src   = s1_src;
++                km->CUDSS_rcr_s1_dst   = s1_dst;
++
++                /* Ownership transferred to km */
++                r_arr = NULL; c_arr = NULL; undo = NULL;
++                s2_node = NULL; s2_ptr = NULL; s2_nbr = NULL; s2_w = NULL;
++                s1_src = NULL; s1_dst = NULL;
++
++                const char *ve = getenv("NGSPICE_CUDSS_VERBOSE");
++                int verbose = (!ve || !*ve || atoi(ve) != 0);
++                if (verbose) {
++                    fprintf(stderr,
++                            "[ngspice-cuDSS RCR] In-memory condensation: eliminated %d/%d nodes "
++                            "(short=%d, ticer=%d) | R %d->%d, C %d->%d (r_short=%.2g, r_path=%.2g, tau=%.2gps, deg<=%d)\n",
++                            total_elim, max_eq - 1, short_merged, ticer_elim,
++                            r_cnt, nr_out, c_cnt, nc_out,
++                            r_short, r_path_max, tau_max * 1.0e12, max_deg);
++                }
++                *out_elim_mask = elim;
++                *out_max_eq = max_eq;
++                elim = NULL;
++            }
++        }
++        free(ru); free(rv); free(rval); free(cu); free(cv); free(cval); free(undo);
++    }
++
++    if (G) { for (int i = 0; i < max_eq; ++i) { free(G[i].nbr); free(G[i].val); free(G[i].cseg); } free(G); }
++    if (C) { for (int i = 0; i < max_eq; ++i) { free(C[i].nbr); free(C[i].val); } free(C); }
++    free(tail_tau);
++    free(s2_node); free(s2_ptr); free(s2_nbr); free(s2_w);
++    free(s1_src); free(s1_dst);
++    free(canon); free(prot_c);
++    free(r_arr); free(c_arr);
++    free(prot); free(elim);
++}
++
++#endif /* KLU */
++#endif /* NGSPICE_CUDSS_RCR_H */
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/analysis/dctran.c b/src/spicelib/analysis/dctran.c
+--- a/src/spicelib/analysis/dctran.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/analysis/dctran.c	2026-12-26 13:57:05.933144035 +0900
 @@ -89,6 +89,23 @@
  #endif
      int save_order;
@@ -3070,7 +4530,7 @@
  #if defined SHARED_MODULE
          redostep = 1;
  #endif
-@@ -681,9 +787,103 @@
+@@ -681,9 +787,104 @@
          ckt->CKTtime += ckt->CKTdelta;
          ckt->CKTdeltaOld[0]=ckt->CKTdelta;
          NIcomCof(ckt);
@@ -3128,9 +4588,10 @@
 +                const double * __restrict__ s0 = km_p->CUDSS_pred_sol[0];
 +                const double * __restrict__ s1 = km_p->CUDSS_pred_sol[1];
 +                double * __restrict__ dst = ckt->CKTrhsOld;
-+                /* Seed CKTstate0 from t_n's converged CKTstate1 so OSDI $limit / non-BSIM4
-+                 * limiting sees t_n's junction state rather than recycled CKTstates[maxOrder+1]. */
-+                if (ckt->CKTnumStates > 0 && ckt->CKTstate0 && ckt->CKTstate1) {
++                /* v0.9: Only copy CKTstate1->CKTstate0 when OSDI or legacy nonlinear devices need it
++                 * (BSIM4v5 reads CKTstate1 directly on MODEINITPRED; eliminates GBs of dead memcpy!). */
++                if ((!km_p->CUDSS_t1_ready || km_p->CUDSS_need_pred_state_copy) &&
++                    ckt->CKTnumStates > 0 && ckt->CKTstate0 && ckt->CKTstate1) {
 +                    memcpy(ckt->CKTstate0, ckt->CKTstate1, (size_t) ckt->CKTnumStates * sizeof(double));
 +                }
 +                if (ckt->CKTorder >= 2 && km_p->CUDSS_pred_hist >= 3 &&
@@ -3175,7 +4636,7 @@
          save_mode = ckt->CKTmode;
          save_order = ckt->CKTorder;
  #ifdef XSPICE
-@@ -708,6 +908,25 @@
+@@ -708,6 +909,25 @@
          /* Central solver step */
          converged = NIiter(ckt,ckt->CKTtranMaxIter);
  
@@ -3201,7 +4662,7 @@
          ckt->CKTstat->STATtimePts ++;
          ckt->CKTmode = (ckt->CKTmode&MODEUIC)|MODETRAN | MODEINITPRED;
          if(firsttime && ckt->CKTstate1 && ckt->CKTstate2 && ckt->CKTstate3) {
-@@ -715,9 +934,23 @@
+@@ -715,9 +935,23 @@
                     (size_t) ckt->CKTnumStates * sizeof(double));
              memcpy(ckt->CKTstate3, ckt->CKTstate1,
                     (size_t) ckt->CKTnumStates * sizeof(double));
@@ -3225,7 +4686,7 @@
                  return(converged);
          }
  
-@@ -774,8 +1007,15 @@
+@@ -774,8 +1008,15 @@
                      ckt->CKTmode = save_mode;
                      ckt->CKTorder = save_order;
                      error = CKTsenDCtran (ckt);
@@ -3242,7 +4703,7 @@
  
                      ckt->CKTmode = save1;
                      ckt->CKTorder = save2;
-@@ -796,6 +1036,12 @@
+@@ -796,6 +1037,12 @@
              error = CKTtrunc(ckt,&newdelta);
              if(error) {
                  UPDATE_STATS(DOING_TRAN);
@@ -3255,7 +4716,7 @@
                  return(error);
              }
              if (newdelta > .9 * ckt->CKTdelta) {
-@@ -825,6 +1071,12 @@
+@@ -825,6 +1072,12 @@
                      error = CKTtrunc(ckt, &newdelta);
                      if (error) {
                          UPDATE_STATS(DOING_TRAN);
@@ -3268,7 +4729,7 @@
                          return(error);
                      }
                      if (newdelta <= 1.05 * ckt->CKTdelta) {
-@@ -832,7 +1084,27 @@
+@@ -832,7 +1085,27 @@
                      }
                  }
                  /* time point OK  - 630 */
@@ -3297,7 +4758,7 @@
  
  #ifdef NDEV
                  if (!ft_norefprint) {
-@@ -861,8 +1133,15 @@
+@@ -861,8 +1134,15 @@
                      ckt->CKTmode = save_mode;
                      ckt->CKTorder = save_order;
                      error = CKTsenDCtran(ckt);
@@ -3314,7 +4775,7 @@
  
                      ckt->CKTmode = save1;
                      ckt->CKTorder = save2;
-@@ -886,7 +1165,12 @@
+@@ -886,7 +1166,12 @@
  #else
                  redostep = 1;
  #endif
@@ -3328,7 +4789,7 @@
  #ifdef STEPDEBUG
                  (void)printf(
                      "delta set to truncation error result: point rejected\n");
-@@ -910,6 +1194,12 @@
+@@ -910,6 +1195,12 @@
                  UPDATE_STATS(0);
                  ckt->CKTag[0] = ckt->CKTag[1] = 0.;
                  /* return upon convergence failure */
@@ -3341,8 +4802,9 @@
                  return(E_TIMESTEP);
              }
          }
---- a/src/spicelib/analysis/noisean.c
-+++ b/src/spicelib/analysis/noisean.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/analysis/noisean.c b/src/spicelib/analysis/noisean.c
+--- a/src/spicelib/analysis/noisean.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/analysis/noisean.c	2026-12-25 21:14:10.993431713 +0900
 @@ -18,6 +18,7 @@
  #include "ngspice/noisedef.h"
  #include "ngspice/sperror.h"
@@ -3820,8 +5282,23 @@
 +
      return(OK);
  }
---- a/src/spicelib/devices/asrc/asrcload.c
-+++ b/src/spicelib/devices/asrc/asrcload.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/analysis/tfanal.c b/src/spicelib/analysis/tfanal.c
+--- a/src/spicelib/analysis/tfanal.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/analysis/tfanal.c	2026-12-26 15:00:00.798378971 +0900
+@@ -71,6 +71,10 @@
+     }
+ 
+     size = SMPmatSize(ckt->CKTmatrix);
++#ifdef KLU
++    if (ckt->CKTkluMODE && (ckt->CKTmaxEqNum - 1) > size)
++        size = ckt->CKTmaxEqNum - 1;
++#endif
+     for(i=0;i<=size;i++) {
+         ckt->CKTrhs[i] = 0;
+     }
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/asrc/asrcload.c b/src/spicelib/devices/asrc/asrcload.c
+--- a/src/spicelib/devices/asrc/asrcload.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/asrc/asrcload.c	2026-12-25 21:10:51.506662954 +0900
 @@ -8,12 +8,89 @@
  #include "asrcdefs.h"
  #include "ngspice/sperror.h"
@@ -4002,8 +5479,9 @@
      for (; model; model = ASRCnextModel(model)) {
          for (here = ASRCinstances(model); here; here=ASRCnextInstance(here)) {
  
---- a/src/spicelib/devices/bsim4/b4cvtest.c
-+++ b/src/spicelib/devices/bsim4/b4cvtest.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/bsim4/b4cvtest.c b/src/spicelib/devices/bsim4/b4cvtest.c
+--- a/src/spicelib/devices/bsim4/b4cvtest.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/bsim4/b4cvtest.c	2026-12-25 01:04:42.499549345 +0900
 @@ -50,6 +50,133 @@
  double Igstot, cgshat, Igdtot, cgdhat, Igbtot, cgbhat;
  double tol0, tol1, tol2, tol3, tol4, tol5, tol6;
@@ -4138,8 +5616,9 @@
      for (; model != NULL; model = BSIM4nextModel(model))
      {    for (here = BSIM4instances(model); here != NULL ;
                here=BSIM4nextInstance(here)) 
---- a/src/spicelib/devices/bsim4/b4ld.c
-+++ b/src/spicelib/devices/bsim4/b4ld.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/bsim4/b4ld.c b/src/spicelib/devices/bsim4/b4ld.c
+--- a/src/spicelib/devices/bsim4/b4ld.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/bsim4/b4ld.c	2026-12-25 16:54:24.716662725 +0900
 @@ -62,10 +62,167 @@
  #ifdef USE_OMP
  int BSIM4LoadOMP(BSIM4instance *here, CKTcircuit *ckt);
@@ -4897,8 +6376,9 @@
             }
      }
  }
---- a/src/spicelib/devices/bsim4/b4trunc.c
-+++ b/src/spicelib/devices/bsim4/b4trunc.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/bsim4/b4trunc.c b/src/spicelib/devices/bsim4/b4trunc.c
+--- a/src/spicelib/devices/bsim4/b4trunc.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/bsim4/b4trunc.c	2026-12-25 01:04:42.502549311 +0900
 @@ -41,6 +41,34 @@
      double debugtemp;
  #endif /* STEPDEBUG */
@@ -4934,8 +6414,9 @@
      for (; model != NULL; model = BSIM4nextModel(model))
      {    for (here = BSIM4instances(model); here != NULL;
             here = BSIM4nextInstance(here))
---- a/src/spicelib/devices/bsim4v5/b4v5cvtest.c
-+++ b/src/spicelib/devices/bsim4v5/b4v5cvtest.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/bsim4v5/b4v5cvtest.c b/src/spicelib/devices/bsim4v5/b4v5cvtest.c
+--- a/src/spicelib/devices/bsim4v5/b4v5cvtest.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/bsim4v5/b4v5cvtest.c	2026-12-25 01:04:42.504549289 +0900
 @@ -39,6 +39,133 @@
  double Igstot, cgshat, Igdtot, cgdhat, Igbtot, cgbhat;
  double tol0, tol1, tol2, tol3, tol4, tol5, tol6;
@@ -5070,8 +6551,9 @@
      for (; model != NULL; model = BSIM4v5nextModel(model))
      {    for (here = BSIM4v5instances(model); here != NULL ;
                here=BSIM4v5nextInstance(here)) 
---- a/src/spicelib/devices/bsim4v5/b4v5ld.c
-+++ b/src/spicelib/devices/bsim4v5/b4v5ld.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/bsim4v5/b4v5ld.c b/src/spicelib/devices/bsim4v5/b4v5ld.c
+--- a/src/spicelib/devices/bsim4v5/b4v5ld.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/bsim4v5/b4v5ld.c	2026-12-25 16:54:24.601664019 +0900
 @@ -51,12 +51,290 @@
      }
  
@@ -6460,8 +7942,9 @@
             }
      }
  }
---- a/src/spicelib/devices/bsim4v5/b4v5trunc.c
-+++ b/src/spicelib/devices/bsim4v5/b4v5trunc.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/bsim4v5/b4v5trunc.c b/src/spicelib/devices/bsim4v5/b4v5trunc.c
+--- a/src/spicelib/devices/bsim4v5/b4v5trunc.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/bsim4v5/b4v5trunc.c	2026-12-25 04:45:46.100854190 +0900
 @@ -28,6 +28,34 @@
      double debugtemp;
  #endif /* STEPDEBUG */
@@ -6497,8 +7980,9 @@
      for (; model != NULL; model = BSIM4v5nextModel(model))
      {    for (here = BSIM4v5instances(model); here != NULL;
  	      here = BSIM4v5nextInstance(here))
---- a/src/spicelib/devices/bsim4v5/bsim4v5def.h
-+++ b/src/spicelib/devices/bsim4v5/bsim4v5def.h
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/bsim4v5/bsim4v5def.h b/src/spicelib/devices/bsim4v5/bsim4v5def.h
+--- a/src/spicelib/devices/bsim4v5/bsim4v5def.h	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/bsim4v5/bsim4v5def.h	2026-12-25 08:15:14.235827163 +0900
 @@ -502,6 +502,32 @@
      double BSIM4v5_102;
      double BSIM4v5_103;
@@ -6544,21 +8028,16 @@
  #endif
  
      /* Flags */
---- a/src/spicelib/devices/cap/cap.c
-+++ b/src/spicelib/devices/cap/cap.c
-@@ -22,6 +22,8 @@
-     IOPU( "m",           CAP_M,               IF_REAL, "Parallel multiplier"),
-     IOPU( "tc1",         CAP_TC1,             IF_REAL, "First order temp. coefficient"),
-     IOPU( "tc2",         CAP_TC2,             IF_REAL, "Second order temp. coefficient"),
-+    IOPU( "vc1",         CAP_VC1,             IF_REAL, "First order voltage coefficient"),
-+    IOPU( "vc2",         CAP_VC2,             IF_REAL, "Second order voltage coefficient"),
-     IOP(  "bv_max",      CAP_BV_MAX,          IF_REAL, "maximum voltage over capacitance"),
-     IOPU( "scale",       CAP_SCALE,           IF_REAL, "Scale factor"),
-     IP(   "sens_cap",    CAP_CAP_SENS,        IF_FLAG, "flag to request sens. WRT cap."),
---- a/src/spicelib/devices/cap/capacld.c
-+++ b/src/spicelib/devices/cap/capacld.c
-@@ -27,7 +27,13 @@
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/cap/capacld.c b/src/spicelib/devices/cap/capacld.c
+--- a/src/spicelib/devices/cap/capacld.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/cap/capacld.c	2026-12-26 13:55:09.515468122 +0900
+@@ -25,9 +25,18 @@
+         for( here = CAPinstances(model); here != NULL;
+                 here = CAPnextInstance(here)) {
  
++            if (here->CAPposNode == here->CAPnegNode)
++                continue;
++
              m = here->CAPm;
  
 -            val = ckt->CKTomega * here->CAPcapac;
@@ -6572,8 +8051,9 @@
  
              *(here->CAPposPosPtr +1) += m * val;
              *(here->CAPnegNegPtr +1) += m * val;
---- a/src/spicelib/devices/cap/capask.c
-+++ b/src/spicelib/devices/cap/capask.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/cap/capask.c b/src/spicelib/devices/cap/capask.c
+--- a/src/spicelib/devices/cap/capask.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/cap/capask.c	2026-12-26 14:59:00.536058491 +0900
 @@ -12,6 +12,20 @@
  #include "ngspice/sperror.h"
  #include "ngspice/suffix.h"
@@ -6608,7 +8088,13 @@
          case CAP_CURRENT:
              if (ckt->CKTcurrentAnalysis & DOING_AC) {
                  errMsg = TMALLOC(char, strlen(msg) + 1);
-@@ -72,9 +92,9 @@
+@@ -68,13 +88,15 @@
+                 return(E_ASKCURRENT);
+             } else if (ckt->CKTcurrentAnalysis & (DOING_DCOP | DOING_TRCV)) {
+                 value->rValue = 0;
++            } else if (here->CAPposNode == here->CAPnegNode || here->CAPqcap < 0) {
++                value->rValue = 0;
+             } else if (ckt->CKTcurrentAnalysis & DOING_TRAN) {
                  if (ckt->CKTmode & MODETRANOP) {
                      value->rValue = 0;
                  } else {
@@ -6620,7 +8106,13 @@
  
              value->rValue *= here->CAPm;
  
-@@ -91,11 +111,11 @@
+@@ -87,15 +109,17 @@
+                 return(E_ASKPOWER);
+             } else if (ckt->CKTcurrentAnalysis & (DOING_DCOP | DOING_TRCV)) {
+                 value->rValue = 0;
++            } else if (here->CAPposNode == here->CAPnegNode || here->CAPqcap < 0) {
++                value->rValue = 0;
+             } else if (ckt->CKTcurrentAnalysis & DOING_TRAN) {
                  if (ckt->CKTmode & MODETRANOP) {
                      value->rValue = 0;
                  } else {
@@ -6634,8 +8126,59 @@
                              (*(ckt->CKTrhsOld + here->CAPposNode) -
                              *(ckt->CKTrhsOld + here->CAPnegNode));
  
---- a/src/spicelib/devices/cap/capdefs.h
-+++ b/src/spicelib/devices/cap/capdefs.h
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/cap/capbindCSC.c b/src/spicelib/devices/cap/capbindCSC.c
+--- a/src/spicelib/devices/cap/capbindCSC.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/cap/capbindCSC.c	2026-12-26 14:58:29.678406444 +0900
+@@ -25,6 +25,7 @@
+         /* loop through all the instances of the model */
+         for (here = CAPinstances(model); here != NULL ; here = CAPnextInstance(here))
+         {
++            if (here->CAPposNode == here->CAPnegNode) continue ;
+             CREATE_KLU_BINDING_TABLE(CAPposPosPtr, CAPposPosBinding, CAPposNode, CAPposNode);
+             CREATE_KLU_BINDING_TABLE(CAPnegNegPtr, CAPnegNegBinding, CAPnegNode, CAPnegNode);
+             CREATE_KLU_BINDING_TABLE(CAPposNegPtr, CAPposNegBinding, CAPposNode, CAPnegNode);
+@@ -49,6 +50,7 @@
+         /* loop through all the instances of the model */
+         for (here = CAPinstances(model); here != NULL ; here = CAPnextInstance(here))
+         {
++            if (here->CAPposNode == here->CAPnegNode) continue ;
+             CONVERT_KLU_BINDING_TABLE_TO_COMPLEX(CAPposPosPtr, CAPposPosBinding, CAPposNode, CAPposNode);
+             CONVERT_KLU_BINDING_TABLE_TO_COMPLEX(CAPnegNegPtr, CAPnegNegBinding, CAPnegNode, CAPnegNode);
+             CONVERT_KLU_BINDING_TABLE_TO_COMPLEX(CAPposNegPtr, CAPposNegBinding, CAPposNode, CAPnegNode);
+@@ -73,6 +75,7 @@
+         /* loop through all the instances of the model */
+         for (here = CAPinstances(model); here != NULL ; here = CAPnextInstance(here))
+         {
++            if (here->CAPposNode == here->CAPnegNode) continue ;
+             CONVERT_KLU_BINDING_TABLE_TO_REAL(CAPposPosPtr, CAPposPosBinding, CAPposNode, CAPposNode);
+             CONVERT_KLU_BINDING_TABLE_TO_REAL(CAPnegNegPtr, CAPnegNegBinding, CAPnegNode, CAPnegNode);
+             CONVERT_KLU_BINDING_TABLE_TO_REAL(CAPposNegPtr, CAPposNegBinding, CAPposNode, CAPnegNode);
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/cap/cap.c b/src/spicelib/devices/cap/cap.c
+--- a/src/spicelib/devices/cap/cap.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/cap/cap.c	2026-12-25 01:31:35.907283529 +0900
+@@ -22,6 +22,8 @@
+     IOPU( "m",           CAP_M,               IF_REAL, "Parallel multiplier"),
+     IOPU( "tc1",         CAP_TC1,             IF_REAL, "First order temp. coefficient"),
+     IOPU( "tc2",         CAP_TC2,             IF_REAL, "Second order temp. coefficient"),
++    IOPU( "vc1",         CAP_VC1,             IF_REAL, "First order voltage coefficient"),
++    IOPU( "vc2",         CAP_VC2,             IF_REAL, "Second order voltage coefficient"),
+     IOP(  "bv_max",      CAP_BV_MAX,          IF_REAL, "maximum voltage over capacitance"),
+     IOPU( "scale",       CAP_SCALE,           IF_REAL, "Scale factor"),
+     IP(   "sens_cap",    CAP_CAP_SENS,        IF_FLAG, "flag to request sens. WRT cap."),
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/cap/capdefs.h b/src/spicelib/devices/cap/capdefs.h
+--- a/src/spicelib/devices/cap/capdefs.h	2026-08-10 22:27:32.000000000 +0900
++++ b/src/spicelib/devices/cap/capdefs.h	2026-12-26 13:55:09.266470954 +0900
+@@ -27,8 +27,8 @@
+ #define CAPname gen.GENname
+ #define CAPstate gen.GENstate
+ 
+-    const int CAPposNode; /* number of positive node of capacitor */
+-    const int CAPnegNode; /* number of negative node of capacitor */
++    int CAPposNode; /* number of positive node of capacitor */
++    int CAPnegNode; /* number of negative node of capacitor */
+ 
+     double CAPtemp;     /* temperature at which this capacitor operates */
+     double CAPdtemp;    /* delta-temperature of this instance */
 @@ -41,6 +41,8 @@
      double CAPm;        /* parallel multiplier */
      double CAPtc1;      /* first temperature coefficient of capacitors */
@@ -6671,9 +8214,10 @@
      CAP_BV_MAX,
  };
  
---- a/src/spicelib/devices/cap/capload.c
-+++ b/src/spicelib/devices/cap/capload.c
-@@ -10,6 +10,367 @@
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/cap/capload.c b/src/spicelib/devices/cap/capload.c
+--- a/src/spicelib/devices/cap/capload.c	2026-08-10 22:27:32.000000000 +0900
++++ b/src/spicelib/devices/cap/capload.c	2026-12-26 14:59:00.488059032 +0900
+@@ -10,6 +10,375 @@
  #include "ngspice/trandefs.h"
  #include "ngspice/sperror.h"
  #include "ngspice/suffix.h"
@@ -6726,6 +8270,8 @@
 +
 +    for (model = (CAPmodel *) inModel; model != NULL; model = CAPnextModel(model)) {
 +        for (here = CAPinstances(model); here != NULL; here = CAPnextInstance(here)) {
++            if (here->CAPposNode == here->CAPnegNode)
++                continue;
 +            if (here->CAPvc1 != 0.0 || here->CAPvc2 != 0.0)
 +                nl_count++;
 +            else if (here->CAPcapac != 0.0 && here->CAPm != 0.0)
@@ -6762,6 +8308,12 @@
 +    int k = 0, kn = 0;
 +    for (model = (CAPmodel *) inModel; model != NULL; model = CAPnextModel(model)) {
 +        for (here = CAPinstances(model); here != NULL; here = CAPnextInstance(here)) {
++            if (here->CAPposNode == here->CAPnegNode) {
++#ifdef KLU
++                here->CAPt1Idx = -1;
++#endif
++                continue;
++            }
 +            if (here->CAPvc1 != 0.0 || here->CAPvc2 != 0.0) {
 +#ifdef KLU
 +                here->CAPt1Idx = -1;
@@ -7041,7 +8593,7 @@
  
  int
  CAPload(GENmodel *inModel, CKTcircuit *ckt)
-@@ -26,6 +387,114 @@
+@@ -26,6 +395,122 @@
      int error;
      double m;
  
@@ -7049,7 +8601,13 @@
 +    if (ckt->CKTmode & MODEINITSMSIG) {
 +        for (; model != NULL; model = CAPnextModel(model)) {
 +            for (here = CAPinstances(model); here != NULL; here = CAPnextInstance(here)) {
-+                if (here->CAPvc1 != 0.0 || here->CAPvc2 != 0.0) {
++                if (here->CAPposNode == here->CAPnegNode) {
++#ifdef KLU
++                here->CAPt1Idx = -1;
++#endif
++                continue;
++            }
++            if (here->CAPvc1 != 0.0 || here->CAPvc2 != 0.0) {
 +                    *(ckt->CKTstate0 + here->CAPqcap) =
 +                        *(ckt->CKTrhsOld + here->CAPposNode) -
 +                        *(ckt->CKTrhsOld + here->CAPnegNode);
@@ -7079,7 +8637,8 @@
 +            int cnt = 0;
 +            for (CAPmodel *mm = model; mm != NULL; mm = CAPnextModel(mm))
 +                for (CAPinstance *hh = CAPinstances(mm); hh != NULL; hh = CAPnextInstance(hh))
-+                    cnt++;
++                    if (hh->CAPposNode != hh->CAPnegNode && hh->CAPqcap >= 0)
++                        cnt++;
 +            free(cap_omp_insts); free(cap_omp_geq); free(cap_omp_ceq);
 +            cap_omp_insts = NULL; cap_omp_geq = NULL; cap_omp_ceq = NULL;
 +            cap_omp_ckt = ckt;
@@ -7095,7 +8654,8 @@
 +                    int kk = 0;
 +                    for (CAPmodel *mm = model; mm != NULL; mm = CAPnextModel(mm))
 +                        for (CAPinstance *hh = CAPinstances(mm); hh != NULL; hh = CAPnextInstance(hh))
-+                            cap_omp_insts[kk++] = hh;
++                            if (hh->CAPposNode != hh->CAPnegNode && hh->CAPqcap >= 0)
++                                cap_omp_insts[kk++] = hh;
 +                } else {
 +                    free(cap_omp_insts); free(cap_omp_geq); free(cap_omp_ceq);
 +                    cap_omp_insts = NULL; cap_omp_geq = NULL; cap_omp_ceq = NULL;
@@ -7156,11 +8716,17 @@
      /* check if capacitors are in the circuit or are open circuited */
      if(ckt->CKTmode & (MODETRAN|MODEAC|MODETRANOP) ) {
          /* evaluate device independent analysis conditions */
-@@ -49,6 +518,38 @@
+@@ -49,6 +534,44 @@
                      vcap = *(ckt->CKTrhsOld+here->CAPposNode) -
                             *(ckt->CKTrhsOld+here->CAPnegNode) ;
                  }
-+                if (here->CAPvc1 != 0.0 || here->CAPvc2 != 0.0) {
++                if (here->CAPposNode == here->CAPnegNode) {
++#ifdef KLU
++                here->CAPt1Idx = -1;
++#endif
++                continue;
++            }
++            if (here->CAPvc1 != 0.0 || here->CAPvc2 != 0.0) {
 +                    /* Tier L0-D: Native voltage-polynomial capacitor
 +                     * C_diff(V) = C0 * (1 + vc1*V + vc2*V^2)
 +                     * Q(V) = C0 * V * (1 + 0.5*vc1*V + (1/3)*vc2*V^2) */
@@ -7195,8 +8761,9 @@
                  if(ckt->CKTmode & (MODETRAN | MODEAC)) {
  #ifndef PREDICTOR
                      if(ckt->CKTmode & MODEINITPRED) {
---- a/src/spicelib/devices/cap/capparam.c
-+++ b/src/spicelib/devices/cap/capparam.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/cap/capparam.c b/src/spicelib/devices/cap/capparam.c
+--- a/src/spicelib/devices/cap/capparam.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/cap/capparam.c	2026-12-25 01:31:35.968282838 +0900
 @@ -73,6 +73,14 @@
          here->CAPtc2 = value->rValue;
          here->CAPtc2Given = TRUE;
@@ -7212,9 +8779,147 @@
      case CAP_BV_MAX:
          here->CAPbv_max = value->rValue;
          here->CAPbv_maxGiven = TRUE;
---- a/src/spicelib/devices/cap/capsetup.c
-+++ b/src/spicelib/devices/cap/capsetup.c
-@@ -98,9 +98,18 @@
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/cap/cappzld.c b/src/spicelib/devices/cap/cappzld.c
+--- a/src/spicelib/devices/cap/cappzld.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/cap/cappzld.c	2026-12-26 14:58:29.747405666 +0900
+@@ -29,6 +29,7 @@
+     for( ; model != NULL; model = CAPnextModel(model)) {
+         for( here = CAPinstances(model);here != NULL; 
+                 here = CAPnextInstance(here)) {
++            if (here->CAPposNode == here->CAPnegNode) continue;
+     
+             val = here->CAPcapac;
+             m = here->CAPm;
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/cap/capsetup.c b/src/spicelib/devices/cap/capsetup.c
+--- a/src/spicelib/devices/cap/capsetup.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/cap/capsetup.c	2026-12-26 14:59:00.438059596 +0900
+@@ -11,6 +11,125 @@
+ #include "capdefs.h"
+ #include "ngspice/sperror.h"
+ #include "ngspice/suffix.h"
++#ifdef KLU
++#include "ngspice/klu.h"
++#include <stdlib.h>
++
++int
++CAP_rcr_collect(GENmodel *inModel, CKTcircuit *ckt, unsigned char *prot, int max_eq,
++                CudssRcrElem **out_arr, int *out_cnt)
++{
++    CAPmodel *model;
++    CAPinstance *here;
++    int cnt = 0;
++
++    NG_IGNORE(ckt);
++    *out_arr = NULL;
++    *out_cnt = 0;
++    for (model = (CAPmodel *) inModel; model != NULL; model = CAPnextModel(model)) {
++        int mod_plain = (!model->CAPtc1Given && !model->CAPtc2Given &&
++                         model->CAPtempCoeff1 == 0.0 && model->CAPtempCoeff2 == 0.0);
++        for (here = CAPinstances(model); here != NULL; here = CAPnextInstance(here)) {
++            int plain = (mod_plain && here->CAPcapGiven &&
++                         !here->CAPwidthGiven && !here->CAPlengthGiven &&
++                         !here->CAPicGiven && !here->CAPbv_maxGiven &&
++                         !here->CAPvc1Given && !here->CAPvc2Given &&
++                         here->CAPvc1 == 0.0 && here->CAPvc2 == 0.0 &&
++                         !here->CAPtc1Given && !here->CAPtc2Given &&
++                         here->CAPcapacinst >= 0.0);
++            if (plain) {
++                cnt++;
++            } else {
++                if (here->CAPposNode >= 0 && here->CAPposNode < max_eq) prot[here->CAPposNode] = 1;
++                if (here->CAPnegNode >= 0 && here->CAPnegNode < max_eq) prot[here->CAPnegNode] = 1;
++            }
++        }
++    }
++    if (cnt <= 0) return 0;
++    CudssRcrElem *arr = (CudssRcrElem *) malloc((size_t) cnt * sizeof(CudssRcrElem));
++    if (!arr) return -1;
++    int k = 0;
++    for (model = (CAPmodel *) inModel; model != NULL; model = CAPnextModel(model)) {
++        int mod_plain = (!model->CAPtc1Given && !model->CAPtc2Given &&
++                         model->CAPtempCoeff1 == 0.0 && model->CAPtempCoeff2 == 0.0);
++        for (here = CAPinstances(model); here != NULL; here = CAPnextInstance(here)) {
++            int plain = (mod_plain && here->CAPcapGiven &&
++                         !here->CAPwidthGiven && !here->CAPlengthGiven &&
++                         !here->CAPicGiven && !here->CAPbv_maxGiven &&
++                         !here->CAPvc1Given && !here->CAPvc2Given &&
++                         here->CAPvc1 == 0.0 && here->CAPvc2 == 0.0 &&
++                         !here->CAPtc1Given && !here->CAPtc2Given &&
++                         here->CAPcapacinst >= 0.0);
++            if (!plain) continue;
++            double m = here->CAPmGiven ? here->CAPm : 1.0;
++            double sc = here->CAPscaleGiven ? here->CAPscale : 1.0;
++            if (m < 0.0 || sc < 0.0) {
++                if (here->CAPposNode >= 0 && here->CAPposNode < max_eq) prot[here->CAPposNode] = 1;
++                if (here->CAPnegNode >= 0 && here->CAPnegNode < max_eq) prot[here->CAPnegNode] = 1;
++                continue;
++            }
++            arr[k].inst = here;
++            arr[k].pos = here->CAPposNode;
++            arr[k].neg = here->CAPnegNode;
++            arr[k].val = here->CAPcapacinst * sc * m;
++            arr[k].orig_val = here->CAPcapacinst;
++            arr[k].orig_m = here->CAPm;
++            arr[k].orig_scale = here->CAPscale;
++            arr[k].orig_pos = here->CAPposNode;
++            arr[k].orig_neg = here->CAPnegNode;
++            arr[k].orig_m_given = here->CAPmGiven ? 1 : 0;
++            arr[k].orig_scale_given = here->CAPscaleGiven ? 1 : 0;
++            k++;
++        }
++    }
++    *out_arr = arr;
++    *out_cnt = k;
++    return 0;
++}
++
++void
++CAP_rcr_apply(const CudssRcrElem *arr, int cnt, const int *u_out, const int *v_out, const double *c_out, int n_out)
++{
++    for (int k = 0; k < cnt; ++k) {
++        CAPinstance *here = (CAPinstance *) arr[k].inst;
++        if (k < n_out) {
++            here->CAPposNode = u_out[k];
++            here->CAPnegNode = v_out[k];
++            here->CAPcapacinst = c_out[k];
++            here->CAPcapac = c_out[k];
++            here->CAPm = 1.0;
++            here->CAPmGiven = 1;
++            here->CAPscale = 1.0;
++            here->CAPscaleGiven = 1;
++        } else {
++            here->CAPposNode = 0;
++            here->CAPnegNode = 0;
++            here->CAPcapacinst = 0.0;
++            here->CAPcapac = 0.0;
++            here->CAPm = 1.0;
++            here->CAPmGiven = 1;
++            here->CAPscale = 1.0;
++            here->CAPscaleGiven = 1;
++        }
++    }
++}
++
++void
++CAP_rcr_restore(const CudssRcrElem *arr, int cnt)
++{
++    for (int k = 0; k < cnt; ++k) {
++        CAPinstance *here = (CAPinstance *) arr[k].inst;
++        here->CAPposNode = arr[k].orig_pos;
++        here->CAPnegNode = arr[k].orig_neg;
++        here->CAPcapacinst = arr[k].orig_val;
++        here->CAPcapac = arr[k].orig_val * (arr[k].orig_scale_given ? arr[k].orig_scale : 1.0);
++        here->CAPm = arr[k].orig_m;
++        here->CAPmGiven = arr[k].orig_m_given;
++        here->CAPscale = arr[k].orig_scale;
++        here->CAPscaleGiven = arr[k].orig_scale_given;
++    }
++}
++#endif
+ 
+ 
+ /*ARGSUSED*/
+@@ -98,9 +217,29 @@
              if (!here->CAPbv_maxGiven) {
                  here->CAPbv_max = model->CAPbv_max;
              }
@@ -7225,6 +8930,17 @@
 +                here->CAPvc2 = 0.0;
 +            }
  
++            if (here->CAPposNode == here->CAPnegNode) {
++                here->CAPqcap = -1;
++#ifdef KLU
++                here->CAPt1Idx = -1;
++#endif
++                here->CAPposPosPtr = SMPmakeElt(matrix, 0, 0);
++                here->CAPnegNegPtr = here->CAPposPosPtr;
++                here->CAPposNegPtr = here->CAPposPosPtr;
++                here->CAPnegPosPtr = here->CAPposPosPtr;
++                continue;
++            }
              here->CAPqcap = *states;
              *states += CAPnumStates;
 +#ifdef KLU
@@ -7233,7 +8949,7 @@
              if(ckt->CKTsenInfo && (ckt->CKTsenInfo->SENmode & TRANSEN) ){
                  *states += CAPnumSenStates * (ckt->CKTsenInfo->SENparms);
              }
-@@ -111,10 +120,29 @@
+@@ -111,10 +250,29 @@
      return(E_NOMEM);\
  } } while(0)
  
@@ -7263,9 +8979,32 @@
          }
      }
      return(OK);
---- a/src/spicelib/devices/cap/captrunc.c
-+++ b/src/spicelib/devices/cap/captrunc.c
-@@ -11,14 +11,100 @@
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/cap/capsload.c b/src/spicelib/devices/cap/capsload.c
+--- a/src/spicelib/devices/cap/capsload.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/cap/capsload.c	2026-12-26 14:59:00.584057949 +0900
+@@ -57,6 +57,7 @@
+         /* loop through all the instances of the model */
+         for (here = CAPinstances(model); here != NULL ;
+                 here=CAPnextInstance(here)) {
++            if (here->CAPposNode == here->CAPnegNode || here->CAPqcap < 0) continue;
+ 
+ #ifdef SENSDEBUG
+             printf("senload instance name %s\n",here->CAPname);
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/cap/capsupd.c b/src/spicelib/devices/cap/capsupd.c
+--- a/src/spicelib/devices/cap/capsupd.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/cap/capsupd.c	2026-12-26 14:59:00.632057408 +0900
+@@ -45,6 +45,7 @@
+         /* loop through all the instances of the model */
+         for (here = CAPinstances(model); here != NULL ;
+                 here=CAPnextInstance(here)) {
++            if (here->CAPposNode == here->CAPnegNode || here->CAPqcap < 0) continue;
+ 
+             vcap = *(ckt->CKTrhsOld+here->CAPposNode) - 
+                 *(ckt->CKTrhsOld+here->CAPnegNode) ;   
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/cap/captrunc.c b/src/spicelib/devices/cap/captrunc.c
+--- a/src/spicelib/devices/cap/captrunc.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/cap/captrunc.c	2026-12-26 13:55:09.557467644 +0900
+@@ -11,18 +11,105 @@
  #include "capdefs.h"
  #include "ngspice/sperror.h"
  #include "ngspice/suffix.h"
@@ -7333,7 +9072,7 @@
 +            int cnt = 0;
 +            for (CAPmodel *mm = model; mm != NULL; mm = CAPnextModel(mm))
 +                for (CAPinstance *hh = CAPinstances(mm); hh != NULL; hh = CAPnextInstance(hh))
-+                    cnt++;
++                    if (hh->CAPposNode != hh->CAPnegNode) cnt++;
 +            free(ct_qcap); ct_qcap = NULL;
 +            ct_ckt = ckt; ct_gen = cur_gen;
 +            ct_model = model; ct_first = first; ct_n = cnt;
@@ -7343,7 +9082,7 @@
 +                    int kk = 0;
 +                    for (CAPmodel *mm = model; mm != NULL; mm = CAPnextModel(mm))
 +                        for (CAPinstance *hh = CAPinstances(mm); hh != NULL; hh = CAPnextInstance(hh))
-+                            ct_qcap[kk++] = hh->CAPqcap;
++                            if (hh->CAPposNode != hh->CAPnegNode) ct_qcap[kk++] = hh->CAPqcap;
 +                }
 +            }
 +        }
@@ -7366,8 +9105,88 @@
      for( ; model!= NULL; model = CAPnextModel(model)) {
          for(here = CAPinstances(model); here != NULL ;
                  here = CAPnextInstance(here)) {
---- a/src/spicelib/devices/res/resnoise.c
-+++ b/src/spicelib/devices/res/resnoise.c
+ 
++            if (here->CAPposNode == here->CAPnegNode) continue;
+             CKTterr(here->CAPqcap,ckt,timeStep);
+         }
+     }
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/res/resbindCSC.c b/src/spicelib/devices/res/resbindCSC.c
+--- a/src/spicelib/devices/res/resbindCSC.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/res/resbindCSC.c	2026-12-26 14:58:29.566407707 +0900
+@@ -25,6 +25,7 @@
+         /* loop through all the instances of the model */
+         for (here = RESinstances(model); here != NULL ; here = RESnextInstance(here))
+         {
++            if (here->RESposNode == here->RESnegNode) continue ;
+             CREATE_KLU_BINDING_TABLE(RESposPosPtr, RESposPosBinding, RESposNode, RESposNode);
+             CREATE_KLU_BINDING_TABLE(RESnegNegPtr, RESnegNegBinding, RESnegNode, RESnegNode);
+             CREATE_KLU_BINDING_TABLE(RESposNegPtr, RESposNegBinding, RESposNode, RESnegNode);
+@@ -49,6 +50,7 @@
+         /* loop through all the instances of the model */
+         for (here = RESinstances(model); here != NULL ; here = RESnextInstance(here))
+         {
++            if (here->RESposNode == here->RESnegNode) continue ;
+             CONVERT_KLU_BINDING_TABLE_TO_COMPLEX(RESposPosPtr, RESposPosBinding, RESposNode, RESposNode);
+             CONVERT_KLU_BINDING_TABLE_TO_COMPLEX(RESnegNegPtr, RESnegNegBinding, RESnegNode, RESnegNode);
+             CONVERT_KLU_BINDING_TABLE_TO_COMPLEX(RESposNegPtr, RESposNegBinding, RESposNode, RESnegNode);
+@@ -73,6 +75,7 @@
+         /* loop through all the instances of the model */
+         for (here = RESinstances(model); here != NULL ; here = RESnextInstance(here))
+         {
++            if (here->RESposNode == here->RESnegNode) continue ;
+             CONVERT_KLU_BINDING_TABLE_TO_REAL(RESposPosPtr, RESposPosBinding, RESposNode, RESposNode);
+             CONVERT_KLU_BINDING_TABLE_TO_REAL(RESnegNegPtr, RESnegNegBinding, RESnegNode, RESnegNode);
+             CONVERT_KLU_BINDING_TABLE_TO_REAL(RESposNegPtr, RESposNegBinding, RESposNode, RESnegNode);
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/res/resdefs.h b/src/spicelib/devices/res/resdefs.h
+--- a/src/spicelib/devices/res/resdefs.h	2026-08-10 22:27:32.000000000 +0900
++++ b/src/spicelib/devices/res/resdefs.h	2026-12-26 14:58:29.377409838 +0900
+@@ -36,8 +36,8 @@
+ #define RESname gen.GENname
+ #define RESstate gen.GENstate
+ 
+-    const int RESposNode;     /* number of positive node of resistor */
+-    const int RESnegNode;     /* number of negative node of resistor */
++    int RESposNode;     /* number of positive node of resistor */
++    int RESnegNode;     /* number of negative node of resistor */
+ 
+     double REStemp;     /* temperature at which this resistor operates */
+     double RESdtemp;    /* delta-temperature of a particular instance  */
+@@ -79,6 +79,7 @@
+     unsigned REStceGiven    : 1;    /* indicates tce parameter specified */
+     unsigned RESnoisyGiven  : 1;    /* indicates if noisy is specified */
+     unsigned RESbv_maxGiven : 1;    /* flags indicates maximum voltage is given */
++    unsigned RESrcrMerged   : 1;    /* v0.9: set when instance holds an RCR-merged resistor */
+     int    RESsenParmNo;            /* parameter # for sensitivity use;
+                                      * set equal to  0 if not a design parameter*/
+ 
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/res/resload.c b/src/spicelib/devices/res/resload.c
+--- a/src/spicelib/devices/res/resload.c	2026-08-10 22:27:32.000000000 +0900
++++ b/src/spicelib/devices/res/resload.c	2026-12-26 13:55:09.349470010 +0900
+@@ -25,6 +25,11 @@
+         for (here = RESinstances(model); here != NULL ;
+                 here = RESnextInstance(here)) {
+ 
++            if (here->RESposNode == here->RESnegNode) {
++                here->REScurrent = 0.0;
++                continue;
++            }
++
+             here->REScurrent = (*(ckt->CKTrhsOld+here->RESposNode) -
+                                 *(ckt->CKTrhsOld+here->RESnegNode)) * here->RESconduct;
+ 
+@@ -56,6 +61,9 @@
+         for (here = RESinstances(model); here != NULL ;
+              here = RESnextInstance(here)) {
+ 
++            if (here->RESposNode == here->RESnegNode)
++                continue;
++
+             if (here->RESacresGiven)
+                 g = here->RESacConduct;
+             else
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/res/resnoise.c b/src/spicelib/devices/res/resnoise.c
+--- a/src/spicelib/devices/res/resnoise.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/res/resnoise.c	2026-12-26 13:55:09.390469544 +0900
 @@ -7,6 +7,7 @@
  #include "ngspice/ngspice.h"
  #include "resdefs.h"
@@ -7410,7 +9229,7 @@
 +            int cnt = 0;
 +            for (model = firstModel; model != NULL; model = RESnextModel(model)) {
 +                for (inst = RESinstances(model); inst != NULL; inst = RESnextInstance(inst)) {
-+                    if (inst->RESnoisy) cnt++;
++                    if (inst->RESnoisy && inst->RESposNode != inst->RESnegNode) cnt++;
 +                }
 +            }
 +            free(s_pairs);
@@ -7420,7 +9239,7 @@
 +                int idx = 0;
 +                for (model = firstModel; model != NULL; model = RESnextModel(model)) {
 +                    for (inst = RESinstances(model); inst != NULL; inst = RESnextInstance(inst)) {
-+                        if (inst->RESnoisy) {
++                        if (inst->RESnoisy && inst->RESposNode != inst->RESnegNode) {
 +                            s_pairs[idx].inst = inst;
 +                            s_pairs[idx].model = model;
 +                            idx++;
@@ -7513,9 +9332,199 @@
      /* define the names of the noise sources */
  
      static char *RESnNames[RESNSRCS] = {
---- a/src/spicelib/devices/res/restemp.c
-+++ b/src/spicelib/devices/res/restemp.c
-@@ -10,6 +10,113 @@
+@@ -54,7 +178,7 @@
+     for (model = firstModel; model != NULL; model = RESnextModel(model)) {
+         for (inst = RESinstances(model); inst != NULL; inst = RESnextInstance(inst)) {
+ 
+-            if (!inst->RESnoisy) continue; /* Quiet resistors are skipped */
++            if (!inst->RESnoisy || inst->RESposNode == inst->RESnegNode) continue; /* Quiet/collapsed resistors are skipped */
+ 
+             switch (operation) {
+ 
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/res/respzld.c b/src/spicelib/devices/res/respzld.c
+--- a/src/spicelib/devices/res/respzld.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/res/respzld.c	2026-12-26 14:58:29.620407098 +0900
+@@ -33,6 +33,8 @@
+         for (here = RESinstances(model); here != NULL ;
+                 here=RESnextInstance(here)) {
+ 
++            if (here->RESposNode == here->RESnegNode) continue;
++
+             if (here->RESacresGiven)
+                 g = here->RESacConduct;
+             else
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/res/ressetup.c b/src/spicelib/devices/res/ressetup.c
+--- a/src/spicelib/devices/res/ressetup.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/res/ressetup.c	2026-12-26 14:58:29.512408316 +0900
+@@ -8,6 +8,150 @@
+ #include "ngspice/smpdefs.h"
+ #include "resdefs.h"
+ #include "ngspice/sperror.h"
++#ifdef KLU
++#include "ngspice/klu.h"
++#include <string.h>
++#include <stdlib.h>
++
++#ifdef NGSPICE_CUDSS
++extern double cudss_effective_resmin_for_setup(CKTcircuit *ckt);
++#endif
++
++static int
++res_is_behav_cap_aux(CKTcircuit *ckt, const RESinstance *here)
++{
++    if (ckt && here->RESnegNode == 0 && here->RESposNode != 0) {
++        const char *nname = CKTnodName(ckt, here->RESposNode);
++        if (nname) {
++            size_t len = strlen(nname);
++            if (len > 5 && strcmp(nname + len - 5, "_int1") == 0)
++                return 1;
++        }
++    }
++    return 0;
++}
++
++int
++RES_rcr_collect(GENmodel *inModel, CKTcircuit *ckt, unsigned char *prot, int max_eq,
++                CudssRcrElem **out_arr, int *out_cnt)
++{
++    RESmodel *model;
++    RESinstance *here;
++    int cnt = 0;
++
++    *out_arr = NULL;
++    *out_cnt = 0;
++    for (model = (RESmodel *) inModel; model != NULL; model = RESnextModel(model)) {
++        int mod_plain = (!model->RESsheetResGiven &&
++                         !model->REStc1Given && !model->REStc2Given && !model->REStceGiven &&
++                         model->REStempCoeff1 == 0.0 && model->REStempCoeff2 == 0.0 &&
++                         model->REStempCoeffe == 0.0);
++        for (here = RESinstances(model); here != NULL; here = RESnextInstance(here)) {
++            int plain = (mod_plain && here->RESresGiven &&
++                         !here->RESwidthGiven && !here->RESlengthGiven &&
++                         !here->RESacresGiven && !here->RESbv_maxGiven &&
++                         !here->REStc1Given && !here->REStc2Given && !here->REStceGiven &&
++                         here->RESresist > 0.0 && !res_is_behav_cap_aux(ckt, here));
++            if (plain) {
++                cnt++;
++            } else {
++                if (here->RESposNode >= 0 && here->RESposNode < max_eq) prot[here->RESposNode] = 1;
++                if (here->RESnegNode >= 0 && here->RESnegNode < max_eq) prot[here->RESnegNode] = 1;
++            }
++        }
++    }
++    if (cnt <= 0) return 0;
++    CudssRcrElem *arr = (CudssRcrElem *) malloc((size_t) cnt * sizeof(CudssRcrElem));
++    if (!arr) return -1;
++    int k = 0;
++    double resmin_floor = 0.0;
++#ifdef NGSPICE_CUDSS
++    resmin_floor = cudss_effective_resmin_for_setup(ckt);
++#endif
++    for (model = (RESmodel *) inModel; model != NULL; model = RESnextModel(model)) {
++        int mod_plain = (!model->RESsheetResGiven &&
++                         !model->REStc1Given && !model->REStc2Given && !model->REStceGiven &&
++                         model->REStempCoeff1 == 0.0 && model->REStempCoeff2 == 0.0 &&
++                         model->REStempCoeffe == 0.0);
++        for (here = RESinstances(model); here != NULL; here = RESnextInstance(here)) {
++            int plain = (mod_plain && here->RESresGiven &&
++                         !here->RESwidthGiven && !here->RESlengthGiven &&
++                         !here->RESacresGiven && !here->RESbv_maxGiven &&
++                         !here->REStc1Given && !here->REStc2Given && !here->REStceGiven &&
++                         here->RESresist > 0.0 && !res_is_behav_cap_aux(ckt, here));
++            if (!plain) continue;
++            double m = here->RESmGiven ? here->RESm : 1.0;
++            double sc = here->RESscaleGiven ? here->RESscale : 1.0;
++            if (m <= 0.0 || sc <= 0.0) {
++                if (here->RESposNode >= 0 && here->RESposNode < max_eq) prot[here->RESposNode] = 1;
++                if (here->RESnegNode >= 0 && here->RESnegNode < max_eq) prot[here->RESnegNode] = 1;
++                continue;
++            }
++            arr[k].inst = here;
++            arr[k].pos = here->RESposNode;
++            arr[k].neg = here->RESnegNode;
++            double r_eff = here->RESresist * sc / m;
++            if (resmin_floor > 0.0 && r_eff < resmin_floor) r_eff = resmin_floor;
++            arr[k].val = r_eff;
++            arr[k].orig_val = here->RESresist;
++            arr[k].orig_m = here->RESm;
++            arr[k].orig_scale = here->RESscale;
++            arr[k].orig_pos = here->RESposNode;
++            arr[k].orig_neg = here->RESnegNode;
++            arr[k].orig_m_given = here->RESmGiven ? 1 : 0;
++            arr[k].orig_scale_given = here->RESscaleGiven ? 1 : 0;
++            k++;
++        }
++    }
++    *out_arr = arr;
++    *out_cnt = k;
++    return 0;
++}
++
++void
++RES_rcr_apply(const CudssRcrElem *arr, int cnt, const int *u_out, const int *v_out, const double *r_out, int n_out)
++{
++    for (int k = 0; k < cnt; ++k) {
++        RESinstance *here = (RESinstance *) arr[k].inst;
++        if (k < n_out) {
++            here->RESposNode = u_out[k];
++            here->RESnegNode = v_out[k];
++            here->RESresist = r_out[k];
++            here->RESm = 1.0;
++            here->RESmGiven = 1;
++            here->RESscale = 1.0;
++            here->RESscaleGiven = 1;
++            here->RESrcrMerged = 1;
++        } else {
++            here->RESposNode = 0;
++            here->RESnegNode = 0;
++            here->RESresist = 1.0e30;
++            here->RESm = 1.0;
++            here->RESmGiven = 1;
++            here->RESscale = 1.0;
++            here->RESscaleGiven = 1;
++            here->RESrcrMerged = 0;
++        }
++    }
++}
++
++void
++RES_rcr_restore(const CudssRcrElem *arr, int cnt)
++{
++    for (int k = 0; k < cnt; ++k) {
++        RESinstance *here = (RESinstance *) arr[k].inst;
++        here->RESposNode = arr[k].orig_pos;
++        here->RESnegNode = arr[k].orig_neg;
++        here->RESresist = arr[k].orig_val;
++        here->RESm = arr[k].orig_m;
++        here->RESmGiven = arr[k].orig_m_given;
++        here->RESscale = arr[k].orig_scale;
++        here->RESscaleGiven = arr[k].orig_scale_given;
++        here->RESrcrMerged = 0;
++        RESupdate_conduct(here, FALSE);
++    }
++}
++#endif
+ 
+ 
+ int
+@@ -69,6 +213,13 @@
+     return(E_NOMEM);\
+ } } while(0)
+ 
++            if (here->RESposNode == here->RESnegNode) {
++                here->RESposPosPtr = SMPmakeElt(matrix, 0, 0);
++                here->RESnegNegPtr = here->RESposPosPtr;
++                here->RESposNegPtr = here->RESposPosPtr;
++                here->RESnegPosPtr = here->RESposPosPtr;
++                continue;
++            }
+             TSTALLOC(RESposPosPtr, RESposNode, RESposNode);
+             TSTALLOC(RESnegNegPtr, RESnegNode, RESnegNode);
+             TSTALLOC(RESposNegPtr, RESposNode, RESnegNode);
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/devices/res/restemp.c b/src/spicelib/devices/res/restemp.c
+--- a/src/spicelib/devices/res/restemp.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/devices/res/restemp.c	2026-12-26 14:58:29.446409060 +0900
+@@ -10,6 +10,120 @@
  #include "resdefs.h"
  #include "ngspice/sperror.h"
  
@@ -7598,13 +9607,20 @@
 +    if (ckt && ckt->CKTmatrix && ckt->CKTmatrix->CKTkluMODE &&
 +        ckt->CKTmatrix->SMPkluMatrix)
 +        mat_n = (int) ckt->CKTmatrix->SMPkluMatrix->KLUmatrixN;
-+#else
-+    NG_IGNORE(ckt);
 +#endif
++    if (mat_n <= 0 && ckt)
++        mat_n = ckt->CKTmaxEqNum - 1;
 +
 +    if (mat_n >= min_n)
 +        return 1e-3; /* 1 mOhm default: guards FP64 conditioning on extracted metal stubs */
 +    return 0.0;
++}
++
++double
++cudss_effective_resmin_for_setup(CKTcircuit *ckt)
++{
++    int dummy_v = 0;
++    return cudss_effective_resmin(ckt, &dummy_v);
 +}
 +
 +static int
@@ -7629,7 +9645,7 @@
  int
  REStemp(GENmodel *inModel, CKTcircuit *ckt)
  /* perform the temperature update to the resistors
-@@ -21,6 +128,13 @@
+@@ -21,6 +135,13 @@
  {
      RESmodel *model =  (RESmodel *)inModel;
      RESinstance *here;
@@ -7643,12 +9659,12 @@
  
  
      /*  loop through all the resistor models */
-@@ -49,9 +163,33 @@
+@@ -49,9 +170,33 @@
              }
  
              RESupdate_conduct(here, TRUE);
 +#ifdef NGSPICE_CUDSS
-+            if (max_conduct > 0.0 && !cudss_is_behav_cap_aux_res(ckt, here)) {
++            if (max_conduct > 0.0 && !here->RESrcrMerged && !cudss_is_behav_cap_aux_res(ckt, here)) {
 +                double g = here->RESconduct;
 +                if (fabs(g) > max_conduct) {
 +                    double r_eff = 1.0 / fabs(g);
@@ -7677,8 +9693,9 @@
      return OK;
  }
  
---- a/src/spicelib/parser/ifeval.c
-+++ b/src/spicelib/parser/ifeval.c
+diff -ruN '--exclude=.git' '--exclude=*.o' '--exclude=*.lo' '--exclude=*.la' '--exclude=*.a' '--exclude=*.so' '--exclude=*.so.*' '--exclude=Makefile' '--exclude=Makefile.in' '--exclude=Makefile.am' '--exclude=config.h' '--exclude=config.log' '--exclude=config.status' '--exclude=libtool' '--exclude=.deps' '--exclude=.libs' '--exclude=autom4te.cache' '--exclude=b4v5_simd8.cpp' '--exclude=cudss_klu_hook.h' '--exclude=cudss_t1_kernels.cu' '--exclude=*.orig' '--exclude=*.rej' a/src/spicelib/parser/ifeval.c b/src/spicelib/parser/ifeval.c
+--- a/src/spicelib/parser/ifeval.c	2026-08-10 22:26:57.000000000 +0900
++++ b/src/spicelib/parser/ifeval.c	2026-12-25 02:18:12.479626132 +0900
 @@ -83,7 +83,11 @@
      double r1, r2;
      int err;

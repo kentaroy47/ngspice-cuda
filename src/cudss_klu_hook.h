@@ -414,8 +414,10 @@ typedef struct sCudssKluCtx {
     double chord_vtol;         /* Tier L2-B: iter>=2 step-weighted KCL tol |dA|*|dV_iter| <= vtol (A) */
     double chord_vtol1;        /* Tier L2-B: iter==1 (PRED) drift-weighted KCL tol |dA|*|V-V_fac| <= vtol1 (A) */
     double chord_stall_res;    /* Tier L2-B: immediate refactor threshold on single-step max_res */
+    double chord_it1_res;      /* v0.9: rescue threshold on iterno==1 bad predictor step (0=off) */
     double chord_rtol;
     double chord_ag0_tol;
+    int    chord_ag0_tol_user; /* v0.9: 1 if user explicitly set NGSPICE_CUDSS_CHORD_AG0TOL */
     double chord_ag0_fac;
     double chord_gmin_fac;
     double chord_cur_ag0;
@@ -845,9 +847,9 @@ static int cudss_gmres_m_max(const CudssKluCtx *ctx, int is_rescue)
         return u;
     }
     double r = cudss_gmres_est_ratio(ctx);
-    /* P1-2: For low-R circuits (R < 4.0, e.g. 460k-LU SAR), m=1 rescue hit rate (~20%) is below
-     * break-even; return 0 to execute zero-CKTload In-Place GPU Refactor+Solve directly on volt_conv/stall. */
-    if (is_rescue && r < 4.0) return 0;
+    /* v0.9: For R < 6.0 (e.g. low-fill SAR), m=2 GMRES rescue has ~40% fail rate and is
+     * net-negative vs direct zero-CKTload In-Place GPU Refactor+Solve; return 0 for direct polish. */
+    if (is_rescue && r < 6.0) return 0;
     double frac = is_rescue ? 0.55 : 0.45;
     int m = (int) floor(frac * r);
     if (m < 1) m = 1;
@@ -880,7 +882,7 @@ static int cudss_l2w_r_cap(const CudssKluCtx *ctx)
     }
     double r = cudss_gmres_est_ratio(ctx);
     if (r < 2.2) return 0;
-    int cap = (r < 4.2) ? 32 : ((r < 8.5) ? 48 : 64);
+    int cap = (r < 3.5) ? 24 : ((r < 8.0) ? 32 : 48);
     if (cap > ctx->l2w_r_cap_alloc) cap = ctx->l2w_r_cap_alloc;
     return cap;
 }
@@ -896,25 +898,25 @@ static int cudss_l2w_k_new_max(const CudssKluCtx *ctx, int is_exact)
     double r = cudss_gmres_est_ratio(ctx);
     int km = 0;
     if (r < 2.2) return 0;
-    else if (r < 3.8) km = 7;
-    else if (r < 6.5) km = 15;
-    else if (r < 11.0) km = is_exact ? 23 : 15;
-    else km = 31;
+    else if (r < 3.5) km = is_exact ? 3 : 7;
+    else if (r < 6.5) km = is_exact ? 7 : 11;
+    else if (r < 11.0) km = 15;
+    else km = 23;
     if (km > ctx->l2w_b_max_alloc - 1) km = ctx->l2w_b_max_alloc - 1;
     return km;
 }
 
 static double cudss_l2w_bucket_extra_eq(int B)
 {
-    if (B <= 1) return 0.08;
+    if (B <= 1) return 0.10;
     if (B <= 2) return 0.25;
-    if (B <= 4) return 0.40;
-    if (B <= 8) return 0.85;
+    if (B <= 4) return 0.45;
+    if (B <= 8) return 0.90;
     if (B <= 12) return 1.35;
-    if (B <= 16) return 1.95;
-    if (B <= 24) return 2.70;
-    if (B <= 32) return 3.45;
-    return 4.80;
+    if (B <= 16) return 1.85;
+    if (B <= 24) return 2.55;
+    if (B <= 32) return 3.40;
+    return 5.00;
 }
 
 static void cudss_l2w_reset_bank(CudssKluCtx *ctx)
@@ -1109,8 +1111,13 @@ static int cudss_klu_analyze(KLUmatrix *km)
     ctx->chord_vtol       = cudss_env_double("NGSPICE_CUDSS_CHORD_VTOL", (preset >= 2) ? 5.0e-7 : 1.0e-7);
     ctx->chord_vtol1      = cudss_env_double("NGSPICE_CUDSS_CHORD_VTOL1", (preset >= 2) ? 5.0e-8 : 1.0e-8);
     ctx->chord_stall_res  = cudss_env_double("NGSPICE_CUDSS_CHORD_STALL_RES", 100.0);
+    ctx->chord_it1_res    = cudss_env_double("NGSPICE_CUDSS_CHORD_IT1_RES", 0.0);
     ctx->chord_rtol       = cudss_env_double("NGSPICE_CUDSS_CHORD_RTOL", 1.0);
-    ctx->chord_ag0_tol    = cudss_env_double("NGSPICE_CUDSS_CHORD_AG0TOL", (preset >= 2) ? 0.80 : 0.50);
+    {
+        const char *ag_env = getenv("NGSPICE_CUDSS_CHORD_AG0TOL");
+        ctx->chord_ag0_tol_user = (ag_env && ag_env[0] != '\0') ? 1 : 0;
+        ctx->chord_ag0_tol = ctx->chord_ag0_tol_user ? atof(ag_env) : ((preset >= 2) ? 0.80 : 0.50);
+    }
     ctx->chord_max_streak = cudss_env_int("NGSPICE_CUDSS_CHORD_MAX",
                                           (ctx->l2w_en > 0) ? ((preset >= 2) ? 28 : 24) : ((preset >= 2) ? 16 : 12));
     ctx->chord_max_iterno = cudss_env_int("NGSPICE_CUDSS_CHORD_MAXIT", 8);
@@ -2258,17 +2265,21 @@ static void cudss_klu_t1_mos_gather_omp_work_impl(void *vwork)
                         }
                     }
                     if (need_w && d > l2w_jrel * fabs(f) + l2w_jflr) {
-                        int row = h_nl_row[k];
-                        if (h_bgen[row] != b_gen) {
-                            if (!use_vtol || ddv > vtol_pri) {
-                                if (__atomic_exchange_n(&h_igen[row], i_gen, __ATOMIC_RELAXED) != i_gen) {
-                                    int pos = __atomic_fetch_add(&w->l2w_knew, 1, __ATOMIC_RELAXED);
-                                    if (pos < 64) h_new_rows[pos] = row;
-                                }
-                            } else if (ddv > vtol_run && __atomic_load_n(&w->l2w_krun, __ATOMIC_RELAXED) < 32) {
-                                if (__atomic_exchange_n(&h_rgen[row], i_gen, __ATOMIC_RELAXED) != i_gen) {
-                                    int pos = __atomic_fetch_add(&w->l2w_krun, 1, __ATOMIC_RELAXED);
-                                    if (pos < 64) h_run_rows[pos] = row;
+                        int is_pri = (!use_vtol || ddv > vtol_pri);
+                        int is_run = (!is_pri && ddv > vtol_run);
+                        if (is_pri || is_run) {
+                            int row = h_nl_row[k];
+                            if (h_bgen[row] != b_gen) {
+                                if (is_pri) {
+                                    if (__atomic_exchange_n(&h_igen[row], i_gen, __ATOMIC_RELAXED) != i_gen) {
+                                        int pos = __atomic_fetch_add(&w->l2w_knew, 1, __ATOMIC_RELAXED);
+                                        if (pos < 64) h_new_rows[pos] = row;
+                                    }
+                                } else if (__atomic_load_n(&w->l2w_krun, __ATOMIC_RELAXED) < 32) {
+                                    if (__atomic_exchange_n(&h_rgen[row], i_gen, __ATOMIC_RELAXED) != i_gen) {
+                                        int pos = __atomic_fetch_add(&w->l2w_krun, 1, __ATOMIC_RELAXED);
+                                        if (pos < 64) h_run_rows[pos] = row;
+                                    }
                                 }
                             }
                         }
@@ -2480,6 +2491,13 @@ static void cudss_klu_t1_set_volt_mask_impl(KLUmatrix *km, const unsigned char *
     free(h_mask);
 }
 
+static double *cudss_klu_get_pinned_rhs_impl(KLUmatrix *km)
+{
+    if (!km || !km->CUDSSctx) return NULL;
+    CudssKluCtx *ctx = (CudssKluCtx *) km->CUDSSctx;
+    return ctx->reg_Interm;
+}
+
 static void cudss_klu_t1_register_rhs_impl(KLUmatrix *km, double *rhs0, double *rhs1, int len)
 {
     if (!km || !km->CUDSSctx) return;
@@ -2590,11 +2608,17 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
                 double ag0_cur = km->CUDSS_t1_ag0;
                 double ag0_ref = fabs(ctx->chord_ag0_fac);
                 if (ag0_ref < 1.0) ag0_ref = 1.0;
-                if (fabs(ag0_cur - ctx->chord_ag0_fac) > ctx->chord_ag0_tol * ag0_ref) {
+                const double R_cur = cudss_gmres_est_ratio(ctx);
+                /* v0.9: R-adaptive ag0_tol: for R < 11 (SAR/DSM/med PEX), tighten to 0.05 so ag0
+                 * stays synced for L2-W & skips Clin scans; for high-R >= 11 (large/xl), keep 0.50
+                 * because L2-K GMRES handles delta-ag0 cheaper than an expensive Refactor. */
+                double eff_ag0_tol = ctx->chord_ag0_tol_user
+                                     ? ctx->chord_ag0_tol
+                                     : ((R_cur < 11.0) ? 0.05 : ctx->chord_ag0_tol);
+                if (fabs(ag0_cur - ctx->chord_ag0_fac) > eff_ag0_tol * ag0_ref) {
                     ctx->n_chord_refac_ag0++;
                 } else {
                     const int k_bad_lim = (ctx->gmres_en > 0 && ctx->gmres_ready) ? cudss_gmres_k_bad_limit(ctx) : 0;
-                    const double R_cur  = cudss_gmres_est_ratio(ctx);
                     const int is_exact  = (allow_ok == 2 || ctx->gmres_exact_mode) ? 1 : 0;
                     const int ag0_same  = (fabs(ag0_cur - ctx->chord_ag0_fac) <= 1.0e-7 * ag0_ref);
                     int n_jbad = 0;
@@ -2646,17 +2670,21 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
                                     if (d > tol && (!use_vtol || ddv > vtol)) n_jbad++;
                                 }
                                 if (need_w && d > l2w_jrel * fabs(f) + l2w_jflr) {
-                                    int row = ctx->h_nl_row[k];
-                                    if (ctx->h_w_bank_gen[row] != b_gen) {
-                                        if (!use_vtol || ddv > vtol_pri) {
-                                            if (__atomic_exchange_n(&ctx->h_w_iter_gen[row], i_gen, __ATOMIC_RELAXED) != i_gen) {
-                                                int pos = __atomic_fetch_add(&l2w_knew, 1, __ATOMIC_RELAXED);
-                                                if (pos < 64) ctx->h_w_new_rows[pos] = row;
-                                            }
-                                        } else if (ddv > vtol_run && __atomic_load_n(&l2w_krun, __ATOMIC_RELAXED) < 32) {
-                                            if (__atomic_exchange_n(&ctx->h_w_run_gen[row], i_gen, __ATOMIC_RELAXED) != i_gen) {
-                                                int pos = __atomic_fetch_add(&l2w_krun, 1, __ATOMIC_RELAXED);
-                                                if (pos < 64) ctx->h_w_run_rows[pos] = row;
+                                    int is_pri = (!use_vtol || ddv > vtol_pri);
+                                    int is_run = (!is_pri && ddv > vtol_run);
+                                    if (is_pri || is_run) {
+                                        int row = ctx->h_nl_row[k];
+                                        if (ctx->h_w_bank_gen[row] != b_gen) {
+                                            if (is_pri) {
+                                                if (__atomic_exchange_n(&ctx->h_w_iter_gen[row], i_gen, __ATOMIC_RELAXED) != i_gen) {
+                                                    int pos = __atomic_fetch_add(&l2w_knew, 1, __ATOMIC_RELAXED);
+                                                    if (pos < 64) ctx->h_w_new_rows[pos] = row;
+                                                }
+                                            } else if (__atomic_load_n(&l2w_krun, __ATOMIC_RELAXED) < 32) {
+                                                if (__atomic_exchange_n(&ctx->h_w_run_gen[row], i_gen, __ATOMIC_RELAXED) != i_gen) {
+                                                    int pos = __atomic_fetch_add(&l2w_krun, 1, __ATOMIC_RELAXED);
+                                                    if (pos < 64) ctx->h_w_run_rows[pos] = row;
+                                                }
                                             }
                                         }
                                     }
@@ -2665,7 +2693,7 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
                         }
                     }
                     const int ski_ok    = ((double) ctx->gmres_cum_extra < 0.85 * R_cur);
-                    const double l2w_ski_lim = 1.5 * R_cur;
+                    const double l2w_ski_lim = 1.4 * R_cur;
                     const int r_cap     = ag0_same ? cudss_l2w_r_cap(ctx) : 0;
                     const int k_new_max = ag0_same ? cudss_l2w_k_new_max(ctx, is_exact) : 0;
                     if (n_jbad == 0) {
@@ -3311,6 +3339,7 @@ static int cudss_klu_solve_ex(KLUmatrix *km, double *host_vec)
             if (!is_exact_nr && (gmres_reason == 1 || use_l2w_this) && ok && max_res < 1.0e90) {
                 int volt_conv = (check_conv_gpu && did_gpu_stats == 2 && ctx->h_chord_stats[2] < 0.5);
                 int stalling  = ((km->CUDSS_chord_iterno >= 2 && max_res > ctx->chord_stall_res) ||
+                                 (km->CUDSS_chord_iterno == 1 && ctx->chord_it1_res > 0.0 && max_res > ctx->chord_it1_res) ||
                                  (max_res > 1.0e4) ||
                                  (ctx->chord_last_was_chord && max_res > 0.70 * ctx->chord_prev_res));
                 if (!volt_conv && !stalling) {

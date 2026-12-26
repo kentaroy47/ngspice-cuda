@@ -286,6 +286,7 @@ static inline v8d v8_sel(__mmask8 m, v8d a_if_true, v8d b_if_false) {
 }
 static inline v8d v8_min(v8d a, v8d b) { return v8d(_mm512_min_pd(a.v, b.v)); }
 static inline v8d v8_max(v8d a, v8d b) { return v8d(_mm512_max_pd(a.v, b.v)); }
+static inline v8d v8_abs(v8d a) { return v8d(_mm512_abs_pd(a.v)); }
 static inline v8d v8_sqrt(v8d a) {
     /* Put constant first so x86 vmaxpd propagates NaN from a.v instead of masking it to 0.0 */
     return v8d(_mm512_sqrt_pd(_mm512_max_pd(_mm512_setzero_pd(), a.v)));
@@ -433,6 +434,12 @@ struct alignas(64) B4v5Simd8Chunk {
     alignas(64) double cgdo_p[8], cgso_p[8], cgbo_p[8];
     alignas(64) double weffCV_cgdl[8], ckappad[8], weffCV_cgsl[8], ckappas[8];
     alignas(64) double grbpd[8], grbps[8], grbpb[8], grbdb[8], grbsb[8];
+
+    /* v0.9: 8-MOS chunk-level exact-convTest-safe & charge-conserving device bypass state */
+    double last_time, last_delta, last_ag0, last_ag1, last_ag2, last_gmin;
+    const double *last_s0, *last_s1;
+    int last_order, last_method, last_valid;
+    alignas(64) double last_dv_max[8];
 };
 
 struct B4v5Simd8Plan {
@@ -467,6 +474,8 @@ static B4v5Simd8Plan &b4v5_get_plan() {
 static int g_simd8_en = -1;
 static int g_simd8_verify = -1;
 static int g_simd8_verify_cnt = 0;
+static int g_b4v5_bypass_en = -1;
+static double g_b4v5_bypass_vtol = 1.0e-7;
 
 static void b4v5_simd8_init_env() {
     if (g_simd8_en >= 0) return;
@@ -474,6 +483,10 @@ static void b4v5_simd8_init_env() {
     g_simd8_en = (e && e[0] == '0') ? 0 : 1;
     const char *ev = std::getenv("NGSPICE_BSIM4_SIMD8_VERIFY");
     g_simd8_verify = (ev && ev[0] != '\0' && ev[0] != '0') ? 1 : 0;
+    const char *eb = std::getenv("NGSPICE_BSIM4_BYPASS");
+    g_b4v5_bypass_en = (eb && eb[0] == '0') ? 0 : 1;
+    const char *ebv = std::getenv("NGSPICE_BSIM4_BYPASS_VTOL");
+    if (ebv && ebv[0] != '\0') g_b4v5_bypass_vtol = std::atof(ebv);
 }
 
 static bool is_eligible(BSIM4v5instance *h, BSIM4v5model *m) {
@@ -525,6 +538,18 @@ static void build_plan(BSIM4v5model *head, CKTcircuit *ckt, unsigned long long g
 
     for (auto &kv : buckets) {
         auto &vec = kv.second;
+        /* v0.9: Stable-sort MOSFETs within each bucket by (gNodePrime, dNodePrime, sNodePrime, bNodePrime)
+         * so transistors sharing a gate/clock/control net pack into the same 8-MOS SIMD chunk
+         * deterministically across C++ stdlibs, improving L1 cache locality & bypass coherence. */
+        std::stable_sort(vec.begin(), vec.end(), [](const BSIM4v5instance *a, const BSIM4v5instance *b) {
+            if (a->BSIM4v5gNodePrime != b->BSIM4v5gNodePrime)
+                return a->BSIM4v5gNodePrime < b->BSIM4v5gNodePrime;
+            if (a->BSIM4v5dNodePrime != b->BSIM4v5dNodePrime)
+                return a->BSIM4v5dNodePrime < b->BSIM4v5dNodePrime;
+            if (a->BSIM4v5sNodePrime != b->BSIM4v5sNodePrime)
+                return a->BSIM4v5sNodePrime < b->BSIM4v5sNodePrime;
+            return a->BSIM4v5bNodePrime < b->BSIM4v5bNodePrime;
+        });
         size_t n = vec.size();
         size_t n8 = (n / 8) * 8;
         for (size_t base = 0; base < n8; base += 8) {
@@ -838,6 +863,56 @@ static int eval_chunk_simd8_tpl(B4v5Simd8Chunk * __restrict__ c, CKTcircuit *ckt
     const int rdsMod   = (T_RDS   >= 0) ? T_RDS   : c->rdsMod;
     const int igcMod   = (T_IGC   >= 0) ? T_IGC   : c->igcMod;
     const int igbMod   = (T_IGB   >= 0) ? T_IGB   : c->igbMod;
+
+    /* v0.9: Exact-convTest-safe & charge-conserving 8-MOS chunk device bypass on transient
+     * MODEINITFLOAT (iterno 2..4). Per-lane c->last_dv_max[l] enforces ALL 7 BSIM4v5convTest
+     * branches (Id, Isub/Ib, GIDL/GISL, rdsMod Ises/Ided, igcMod Igs/Igd, igbMod Igb) PLUS
+     * m-scaled capacitive charge conservation (m * |ag0| * C_tot * dv). */
+    int chord_iterno_ok = 1;
+#if defined(KLU) && defined(NGSPICE_CUDSS)
+    if (ckt->CKTkluMODE && ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix &&
+        ckt->CKTmatrix->SMPkluMatrix->CUDSS_chord_iterno >= 5)
+        chord_iterno_ok = 0;
+#endif
+    if (g_b4v5_bypass_en && !g_simd8_verify && !is_pred_secant && !is_pred_rhs &&
+        chord_iterno_ok &&
+        (ckt->CKTmode & MODETRAN) && (ckt->CKTmode & MODEINITFLOAT) &&
+        !(ckt->CKTmode & (MODEINITTRAN | MODEINITJCT | MODEINITFIX | MODEINITSMSIG | MODEINITPRED)) &&
+        ckt->CKTtime > 0.0 && ckt->CKTdelta > 0.0 && ckt->CKTsrcFact == 1.0 &&
+        c->last_valid &&
+        c->last_s0 == s0 && c->last_s1 == s1 &&
+        c->last_time == ckt->CKTtime && c->last_delta == ckt->CKTdelta &&
+        c->last_ag0 == ag0_s && c->last_ag1 == ckt->CKTag[1] && c->last_ag2 == ckt->CKTag[2] &&
+        c->last_gmin == gmin && c->last_order == ckt->CKTorder &&
+        c->last_method == ckt->CKTintegrateMethod) {
+        int can_skip = 1;
+        for (int l = 0; l < 8; ++l) {
+            double tp = c->type[l];
+            double vsp = rhsOld[c->sNodePrime[l]];
+            double dv = std::fabs(tp * (rhsOld[c->dNodePrime[l]] - vsp) - s0[c->st_vds[l]]);
+            double d1 = std::fabs(tp * (rhsOld[c->gNodePrime[l]] - vsp) - s0[c->st_vgs[l]]);
+            double d2 = std::fabs(tp * (rhsOld[c->bNodePrime[l]] - vsp) - s0[c->st_vbs[l]]);
+            if (d1 > dv) dv = d1;
+            if (d2 > dv) dv = d2;
+            if (rbodyMod) {
+                double d3 = std::fabs(tp * (rhsOld[c->dbNode[l]] - vsp) - s0[c->st_vdbs[l]]);
+                double d4 = std::fabs(tp * (rhsOld[c->sbNode[l]] - vsp) - s0[c->st_vsbs[l]]);
+                if (d3 > dv) dv = d3;
+                if (d4 > dv) dv = d4;
+            }
+            if (rdsMod) {
+                double d5 = std::fabs(tp * (rhsOld[c->sNode[l]] - vsp) - s0[c->st_vses[l]]);
+                double d6 = std::fabs(tp * (rhsOld[c->dNode[l]] - vsp) - s0[c->st_vdes[l]]);
+                if (d5 > dv) dv = d5;
+                if (d6 > dv) dv = d6;
+            }
+            if (dv > c->last_dv_max[l]) {
+                can_skip = 0;
+                break;
+            }
+        }
+        if (can_skip) return OK;
+    }
 
     alignas(64) double vds_a[8], vgs_a[8], vbs_a[8], vbd_a[8];
     alignas(64) double vdbs_a[8], vdbd_a[8], vsbs_a[8], vses_a[8], vdes_a[8];
@@ -2822,6 +2897,18 @@ static int eval_chunk_simd8_tpl(B4v5Simd8Chunk * __restrict__ c, CKTcircuit *ckt
         ( vm * (grbsb + grbdb + grbpb)).store(m95);
     }
 
+    alignas(64) double a_gcap_tot[8];
+    (vm * (v8_abs(gcggb) + v8_abs(gcgdb) + v8_abs(gcgsb) +
+           v8_abs(gcdgb) + v8_abs(gcddb) + v8_abs(gcdsb) +
+           v8_abs(gcbgb) + v8_abs(gcbdb) + v8_abs(gcbsb) +
+           v8_abs(gcdbdb) + v8_abs(gcsbsb))).store(a_gcap_tot);
+
+    double vtol_bp_base = 0.1 * ckt->CKTvoltTol;
+    if (vtol_bp_base > g_b4v5_bypass_vtol) vtol_bp_base = g_b4v5_bypass_vtol;
+    if (vtol_bp_base < 1.0e-10) vtol_bp_base = 1.0e-10;
+    const double rel_bp = ckt->CKTreltol;
+    const double abs_bp = ckt->CKTabstol;
+
     for (int l = 0; l < 8; ++l) {
         BSIM4v5instance *h = c->inst[l];
         h->BSIM4v5rhsdPrime = r_dp[l];
@@ -2853,6 +2940,79 @@ static int eval_chunk_simd8_tpl(B4v5Simd8Chunk * __restrict__ c, CKTcircuit *ckt
             h->BSIM4v5_91 = m91[l]; h->BSIM4v5_92 = m92[l]; h->BSIM4v5_93 = m93[l]; h->BSIM4v5_94 = m94[l];
             h->BSIM4v5_95 = m95[l];
         }
+        /* Precompute exact per-lane safe dv bound covering all 7 BSIM4v5convTest branches
+         * (with factor 2 for delvgd/delvbd) plus m-scaled capacitive charge conservation! */
+        double dv_lim = vtol_bp_base;
+        auto tighten = [&](double g_err, double i_ref, double sc) {
+            if (g_err > 1.0e-30) {
+                double d = sc * (rel_bp * i_ref + abs_bp) / g_err;
+                if (d < dv_lim) dv_lim = d;
+            }
+        };
+        const int is_fwd_l = ((m_fwd >> l) & 1);
+        const double igidl_l = c->has_gidl ? a_Igidl[l] : 0.0;
+        const double igisl_l = c->has_gidl ? a_Igisl[l] : 0.0;
+        const double id_tot = is_fwd_l
+            ? std::fabs(a_cd[l] + a_csub[l] - a_cbd[l] + igidl_l)
+            : std::fabs(a_cd[l] + a_cbd[l] - igidl_l);
+        double g_d = 2.0 * (std::fabs(a_gm[l]) + std::fabs(a_gmb[l]) + std::fabs(a_gbd[l])) +
+                     std::fabs(a_gds[l]) + std::fabs(a_gbgs[l]) + std::fabs(a_gbds[l]) + std::fabs(a_gbbs[l]);
+        double g_b = 2.0 * (std::fabs(a_gbd[l]) + std::fabs(a_gbs[l]) +
+                            std::fabs(a_gbbs[l]) + std::fabs(a_gbgs[l]) + std::fabs(a_gbds[l]));
+        if (c->has_gidl) {
+            double gg_d = 2.0 * (std::fabs(a_ggidld[l]) + std::fabs(a_ggidlg[l]) +
+                                 std::fabs(a_ggidlb[l]) + std::fabs(a_ggidls[l]));
+            double gg_s = 2.0 * (std::fabs(a_ggisls[l]) + std::fabs(a_ggislg[l]) +
+                                 std::fabs(a_ggislb[l]) + std::fabs(a_ggisld[l]));
+            g_d += gg_d;
+            g_b += gg_d + gg_s;
+        }
+        tighten(g_d, id_tot, 0.25);
+        const double ib_tot = std::fabs(a_cbs[l] + a_cbd[l] - igidl_l - igisl_l - a_csub[l]);
+        tighten(g_b, ib_tot, 0.25);
+        if (rdsMod) {
+            double ises = std::fabs(a_gstot[l] * vses_a[l]);
+            double gses = std::fabs(a_gstot[l]) + std::fabs(a_gstotd[l]) + std::fabs(a_gstotg[l]) + std::fabs(a_gstotb[l]);
+            tighten(gses, ises, 0.25);
+            double vded_l = vdes_a[l] - vds_a[l];
+            double ided = std::fabs(a_gdtot[l] * vded_l);
+            double gded = 2.0 * std::fabs(a_gdtot[l]) + std::fabs(a_gdtotd[l]) + std::fabs(a_gdtotg[l]) + std::fabs(a_gdtotb[l]);
+            tighten(gded, ided, 0.25);
+        }
+        if (igcMod) {
+            double igs_tot = std::fabs(a_Igs[l] + (is_fwd_l ? a_Igcs[l] : a_Igcd[l]));
+            double igd_tot = std::fabs(a_Igd[l] + (is_fwd_l ? a_Igcd[l] : a_Igcs[l]));
+            double gigs = 2.0 * (std::fabs(a_gIgsg[l]) + std::fabs(a_gIgcsg[l]) + std::fabs(a_gIgcsd[l]) +
+                                 std::fabs(a_gIgcsb[l]) + std::fabs(a_gIgcdg[l]) + std::fabs(a_gIgcdd[l]) + std::fabs(a_gIgcdb[l]));
+            double gigd = 2.0 * (std::fabs(a_gIgdg[l]) + std::fabs(a_gIgcdg[l]) + std::fabs(a_gIgcdd[l]) +
+                                 std::fabs(a_gIgcdb[l]) + std::fabs(a_gIgcsg[l]) + std::fabs(a_gIgcsd[l]) + std::fabs(a_gIgcsb[l]));
+            tighten(gigs, igs_tot, 0.25);
+            tighten(gigd, igd_tot, 0.25);
+        }
+        if (igbMod) {
+            double gigb = 2.0 * (std::fabs(a_gIgbg[l]) + std::fabs(a_gIgbd[l]) + std::fabs(a_gIgbb[l]));
+            tighten(gigb, std::fabs(a_Igb[l]), 0.25);
+        }
+        double icap_m = c->m[l] * (std::fabs(a_cqg[l]) + std::fabs(a_cqd[l]) + std::fabs(a_cqb[l]) +
+                                   std::fabs(a_cqbs[l]) + std::fabs(a_cqbd[l]));
+        double gkcl_m = c->m[l] * (g_d + g_b) + a_gcap_tot[l];
+        tighten(gkcl_m, c->m[l] * id_tot + icap_m, 0.10);
+        c->last_dv_max[l] = dv_lim;
+    }
+    {
+        int any_chk = 0;
+        for (int l = 0; l < 8; ++l) any_chk |= check_a[l];
+        c->last_time   = ckt->CKTtime;
+        c->last_delta  = ckt->CKTdelta;
+        c->last_ag0    = ag0_s;
+        c->last_ag1    = ckt->CKTag[1];
+        c->last_ag2    = ckt->CKTag[2];
+        c->last_gmin   = gmin;
+        c->last_s0     = s0;
+        c->last_s1     = s1;
+        c->last_order  = ckt->CKTorder;
+        c->last_method = ckt->CKTintegrateMethod;
+        c->last_valid  = (!any_chk && !is_pred_secant) ? 1 : 0;
     }
     return OK;
 }

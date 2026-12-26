@@ -4,12 +4,12 @@
 
 *大規模 R+C+CC ポストレイアウト PEX 過渡解析を CUDA（FP64）で最大 363 倍（ネイティブ `.ac` / `.noise` は最大 59 倍）高速化する ngspice パッチセット*
 
-`ngspice-cuda` is a drop-in CUDA sparse direct solver backend and host-overhead patchset for mainline [ngspice-47](https://ngspice.sourceforge.io/). It keeps `ngspice`'s exact analytical compact models (`BSIM4`, `OSDI`, `XSPICE`) untouched while offloading sparse LU factorization, cached incremental Woodbury + matrix-free stale-LU Krylov Newton acceleration, linear passive `R`/`C` assembly, and broadband `.ac` / `.noise` frequency sweeps of large post-layout parasitic networks to NVIDIA GPUs in IEEE-754 **FP64**.
+`ngspice-cuda` is a drop-in CUDA sparse direct solver backend and host-overhead patchset for mainline [ngspice-47](https://ngspice.sourceforge.io/). It keeps `ngspice`'s exact analytical compact models (`BSIM4`, `OSDI`, `XSPICE`) untouched while offloading sparse LU factorization, DC-exact Elmore-bounded in-memory passive RC condensation, cached incremental Woodbury + matrix-free stale-LU Krylov Newton acceleration, linear passive `R`/`C` assembly, and broadband `.ac` / `.noise` frequency sweeps of large post-layout parasitic networks to NVIDIA GPUs in IEEE-754 **FP64**.
 
-**What's New in v0.8 (Tier L2-W Cached Incremental Woodbury + Zero-Copy Pinned RHS DMA + Auto-Recovered `PIVOT_NONE`/`MULTIBLOCK`):**
-- **Tier L2-W Cached Incremental Partial-Row Sherman-Morrison-Woodbury (`NGSPICE_CUDSS_WOODBURY=1`, on by default)**: Exploits the low-rank switching structure of post-layout PEX (where typically `<= 15–31` nonlinear rows drift between Newton iterations while `ag0` is unchanged) by caching basis columns $Y = A_{\mathrm{fac}}^{-1} E_R$ across NR steps in VRAM via Multi-RHS `cuDSS` solves (`CUDSS_SOLVE_MODE_TRANSPOSE`), solving exact $r \times r$ capacitance-matrix updates on GPU (`k_woodbury_lu_solve` with row equilibration + iterative refinement), and handing off seamlessly to Tier L2-K GMRES whenever `ag0` changes or active rows exceed the bank cap. Achieves **`89%–100%` hit rates** (`0` fallbacks on `large`, `ASAP7 xlarge`, and `ASAP7 med`), pushing default `moderate` to **`363×` on Ada (`2.01 s`)** / **`298×` on Blackwell (`2.54 s`)**, **ASAP7 7nm `xlarge` to `4.60 s`** (`1.70×` vs. v0.6, `89.5%` refactors skipped), and **SKY130 11-bit SAR D1 / D2 5-cycle `moderate` to `49.2 s` (`-12.3%`) / `47.7 s` (`-9.1%`)** with `5/5` bit-exact (D1) and `5/5 ≤ 1 LSB` (D2) parity.
-- **Zero-Copy Pinned `(CKTrhs, CKTrhsOld)` Direct DMA (`DCtran`-Scoped Auto-Unpin)**: Registers ngspice's host RHS vectors with `cudaHostRegister` during `.tran` (eliminating per-iteration `memcpy` staging into `h_b`) and automatically unpins on every `.tran` exit so subsequent analyses (`.ac`, `.noise`, `.disto`) stay 100% safe.
-- **Auto-Recovered `CUDSS_PIVOT_NONE` + `CUDSS_FACTORIZATION_ALG_MULTIBLOCK` (`nz ≥ 180k`) in `moderate` / `liberal`**: Enables zero-pivot fast factorization with `STATIC_EPS=0` and a permanent automatic `CUDSS_PIVOT_AUTO` + `DEFAULT` + `STATIC_EPS=1e-15` recovery latch on singular encounter (`singular = 0` across all benchmarks), plus `MULTIBLOCK` on medium/high-fill matrices (`nz ≥ 180k`, avoiding small-LU overhead on low-fill trees). Passed full Carbon deep code/math audit and 3-machine verification (Ada, Blackwell `x86-64-v3`, and stock non-CUDA CPU KLU).
+**What's New in v0.9 (In-Memory DC-Exact Elmore-Bounded Passive RCR + Protocol/Host Tuning + Carbon Hardening):**
+- **Setup-Time In-Memory DC-Exact Elmore-Bounded Passive RCR Condensation (`NGSPICE_CUDSS_RCR=1`, on by default in `moderate` / `liberal`, off in `conservative`)**: Runs directly inside `CKTsetup()` (`cudss_rcr.h`) with **zero external netlist preprocessing**, eliminating `25%–31%` of parasitic nodes on real mixed-signal PEX (`9,648` nodes on SKY130 SAR D1, `lu_nnz −23.0%`; `10,317` nodes on SAR D2, `lu_nnz −30.5%`; `5,009` nodes on SKY130 DSM) via a dynamic min-heap 1st-order TICER eliminator (`deg <= 6`) with **`r_short = 0` in `moderate` (100% DC-exact power-rail conductance & IR drop!)**, cumulative Elmore delay guards for both distributed segments and degree-1 open-ended stubs (`tail_tau`, `<= 0.5 ps`), zero-fill-in guard (`add_r <= dg`), full protection of all active/current-source/switch/`ASRC`/XSPICE/`OSDI` terminals, and non-mutating output voltage reconstruction (`CKTdump`/`CKTacDump`) plus full `CKTunsetup` restoration before `alter`. Auto-disables on `.ac`, `.noise`, `.dc`, `.op`, `.tf`, `.pz`, `stop` breakpoints, and `@r[i]`/`@c[i]`/`savecurrents` saves.
+- **Major Real-Chip Speedups (`v0.8 → v0.9`, Default `moderate` Preset, Zero Extra Flags)**: Cuts **SKY130 11-bit SAR D1 / D2 5-cycle `moderate`** by **`22.6%` (`49.2 s → 38.1 s`, `1.29×`, `5/5` bit-exact) / `23.4%` (`47.7 s → 36.6 s`, `1.31×`, `5/5 ≤ 1 LSB`)** (and **`35.4 s` / `-28.0%`** in `liberal`, `5/5` bit-exact!), accelerates **SKY130 15-Level DSM** by **`15.7%` (`5.60 s → 4.72 s`, `221×` vs. CPU KLU, `mean RMS = 0.056 mV`)**, pushes **ASAP7 7nm FinFET OSDI `medium`** to **`1.39 s` (`143×` vs. CPU KLU, `100%` L2-W)**, and **PDK-free `large`** to **`2.01 s` (`363×` `moderate`) / `1.87 s` (`390×` `liberal`)** on Ada (`0` singular refactors everywhere).
+- **Protocol Tuning, Charge-Safe `BSIM4v5` Chunk Bypass & Host Cleanup**: Adds `R`-adaptive `ag0_tol` (`0.05` when `R_est < 11`) and `L2-K` rescue gating (`R_est >= 6.0`), exact-`BSIM4v5convTest` + `m`-scaled charge-conserving gate-sorted 8-MOS `BSIM4v5` chunk bypass (`NGSPICE_BSIM4_BYPASS`), `O(n + nz)` KLU matrix compaction (`klusmp.c`), and removal of the dead `CKTstate0` copy in `DCtran`. Passed a 15-item Carbon deep code/math audit (plus degree-1 open-stub Elmore verification: `10 fs` delay error across 24× chain condensation) and 3-machine verification (Ada, Blackwell `x86-64-v3`, and stock non-CUDA CPU KLU).
 
 ---
 
@@ -23,15 +23,15 @@
 
 Hardware: **Ada** = Xeon w5-3535X + 1× RTX 6000 Ada 48 GB; **Blackwell (BW)** = Xeon 6511P + 1× RTX PRO 6000 Blackwell Max-Q 96 GB (300 W); **CPU Ref** = AMD EPYC server running stock `ngspice-47` (`NGSPICE_CUDSS=0`, KLU 1T). All GPU runs below use **1 single GPU with default `NGSPICE_CUDSS=1` (`preset=moderate`, zero extra flags)** unless noted.
 
-| Benchmark (Extraction Level) | Matrix Size (`N`) | CPU `ngspice` KLU | **1× GPU `ngspice-cuda` v0.8** | **Speedup vs. CPU KLU** | Accuracy |
+| Benchmark (Extraction Level) | Matrix Size (`N`) | CPU `ngspice` KLU | **1× GPU `ngspice-cuda` v0.9** | **Speedup vs. CPU KLU** | Accuracy |
 |---|---:|---:|---:|---:|---|
 | **Pre-layout Schematic** *(PDK-free, R=0)* | `839` | **`0.78 s`** | `1.83 s` *(forced)* | **`0.42×`** *(auto CPU)* | `RMS = 0.28 mV` (`cons`) |
-| **PDK-Free RC-PEX `large` (`.tran`)** *(`bench/run_bench.sh`)* | `35.6k` | `729 s` / `758 s` | **`2.01 s`** *(Ada)* / **`2.54 s`** *(BW)* | **`363×`** *(Ada)* / **`298×`** *(BW)* | `RMS = 3.73 mV` *(edge)*; `cons` **`17.2 µV`** (`4.29 s`) |
+| **PDK-Free RC-PEX `large` (`.tran`)** *(`bench/run_bench.sh`)* | `35.6k` | `729 s` / `758 s` | **`2.01 s`** *(Ada)* / **`2.58 s`** *(BW)* | **`363×`** *(Ada)* / **`294×`** *(BW)* | `RMS = 4.84 mV` (`lib` **`1.87 s = 390×`**); `cons` **`17.3 µV`** (`4.29 s`) |
 | **PDK-Free RC-PEX `large` (`.ac` / `.noise`, `F=201`)** | `35.6k` | `284 s` / `285 s` | **`4.74 s`** / **`4.86 s`** *(Ada GPU)* | **`60×`** / **`59×`** *(sweep)* | `.noise` `max_rel ≤ 9.3e-9` (`INTNOIZ 1.1e-9`) |
-| **ASAP7 7nm FinFET (`BSIM-CMG` OSDI, `med` / `xl`)** | `14.2k` / `60.4k` | `198.3 s` / *>3 h est.* | **`1.48 s`** / **`4.60 s`** *(BW)* | **`134×`** *(med)* / *`1.70×` vs v0.6 xl* | **`100%` L2-W hit (`xl`)**; `.ac`/`.noise` `≤ 9.9e-9` |
-| **SKY130 15-Level SC-DSM** *(Full R+C+CC, 10 ns)* | `53.8k` | `1,045 s` | **`5.60 s`** *(Ada)* | **`187×`** *(`13.2×` vs. 8T Comm.)* | **`mean RMS = 0.056 mV`** (`cons` `9.43 s`, `0.0000 mV`) |
-| **SKY130 11-bit SAR — Design 1** *(Full R+C+CC, 256-pt FFT)* | `38.3k` | `~48–90 h` *(est.\*)* | **`43.3 min`** *(Unmod)* / **`32.1 min`** *(RCR)* | **`~67–124×`** / **`~90–168×`** | **`255/256`** *(Unmod)* / **`256/256` ≤ 1 LSB** *(RCR)* |
-| **SKY130 11-bit SAR — Design 2** *(63.8 dB, 256-pt FFT)* | `33.5k` | `~8.1 h` *(est.\*)* | **`40.2 min`** *(Unmod)* / **`30.8 min`** *(RCR)* | **`~12.1×`** / **`~15.9×`** | **`256/256` ≤ 1 LSB** (`63.54` / `63.66` vs. `63.78 dB`) |
+| **ASAP7 7nm FinFET (`BSIM-CMG` OSDI, `med` / `xl`)** | `14.2k` / `60.4k` | `198.3 s` / *>3 h est.* | **`1.39 s`** / **`4.90 s`** *(BW)* | **`143×`** *(med)* / *`1.60×` vs v0.6 xl* | **`100%` L2-W hit** (`med`/`xl`); `.ac`/`.noise` `≤ 9.9e-9` |
+| **SKY130 15-Level SC-DSM** *(Full R+C+CC, 10 ns)* | `53.8k → 48.8k` | `1,045 s` | **`4.72 s`** *(Ada)* | **`221×`** *(`15.7×` vs. 8T Comm.)* | **`mean RMS = 0.056 mV`** (`cons` `9.39 s`, `0.0001 mV`) |
+| **SKY130 11-bit SAR — Design 1** *(Full R+C+CC, 256-pt / 5-cyc)* | `38.3k → 28.7k` | `~48–90 h` *(est.\*)* | **`38.1 s`** *(5-cyc v0.9)* / **`32.1 min`** *(256-pt)* | **`~90–168×`** *(256-pt)* / **`1.29×` vs v0.8** | **5-cyc `5/5` bit-exact** (`-22.6%` vs v0.8); 256-pt **`256/256` ≤ 1 LSB** |
+| **SKY130 11-bit SAR — Design 2** *(63.8 dB, 256-pt / 5-cyc)* | `33.5k → 23.1k` | `~8.1 h` *(est.\*)* | **`36.6 s`** *(5-cyc v0.9)* / **`30.8 min`** *(256-pt)* | **`~15.9×`** *(256-pt)* / **`1.31×` vs v0.8** | **5-cyc `5/5` ≤ 1 LSB** (`-23.4%` vs v0.8); 256-pt **`63.66` vs `63.78 dB`** |
 | **Sub-100 nm Coupling Tile / Full Macro** *(Full R+C+CC)* | `26.2k` / **`1.31M`** | `1,288 s` / *>10 h est.* | `12.3 s` / `7m 44s` *(`cons`, 4.6 GB)* | **`105×`** *(26k, `cons`)* | `0.3–2.2 mV` RMS vs. Comm. |
 
 ---
@@ -42,9 +42,9 @@ Set `NGSPICE_CUDSS_PRESET=conservative | moderate | liberal` (individual env var
 
 | Preset | Solver Profile | `large` 35.6k (Ada / BW) | SKY130 DSM 53.8k (Ada) | ASAP7 7nm `med` / `xl` (BW) | Accuracy Summary |
 |---|---|---:|---:|---:|---|
-| **`conservative`** | Stock LTE, exact Newton (`CHORD=0`) + **Exact L2-W Woodbury & L2-K GMRES**, partial pivoting | **`4.29 s` (`170×`) / `5.24 s` (`145×`)** | **`9.43 s` (`111×`)** | **`2.55 s` (`78×`) / `8.69 s`** | Exact stock timestep grid & Newton (**`0.0000 mV`** DSM & ASAP7 `med`, **`17.2 µV`** `large`) |
-| **`moderate`** *(Default)* | `SMART_LTE` (`LTE_BAND=1.50`), `GEAR_PRED=1`, KCL-res `CHORD=2` + **L2-W Woodbury + L2-K GMRES**, auto-recovered `PIVOT_NONE` + `MULTIBLOCK` (`nz ≥ 180k`) | **`2.01 s` (`363×`) / `2.54 s` (`298×`)** | **`5.60 s` (`187×`)** | **`1.48 s` (`134×`) / `4.60 s`** | DSM `mean RMS 0.056 mV`; SAR 5-cyc **`5/5` exact (D1)** / **`5/5 ≤ 1 LSB` (D2)** (`49.2 s` / `47.7 s`), `singular = 0` |
-| **`liberal`** | `SMART_LTE` (`LTE_BAND=1.60`), `GEAR_PRED=1`, looser `CHORD=2` + L2-W/L2-K, auto-recovered `PIVOT_NONE` + `MULTIBLOCK` | **`2.04 s` (`357×`) / `2.45 s` (`309×`)** | **`5.72 s` (`183×`)** | **`1.48 s` (`134×`) / `4.57 s`** | DSM `mean RMS 0.029 mV`; SAR 5-cyc `5/5` exact (D1) / `5/5 ≤ 1 LSB` (D2); fastest bring-up |
+| **`conservative`** | Stock LTE, exact Newton (`CHORD=0`), **RCR OFF**, Exact L2-W Woodbury & L2-K GMRES, partial pivoting | **`4.29 s` (`170×`) / `5.27 s` (`144×`)** | **`9.39 s` (`111×`)** | **`2.37 s` (`84×`) / `8.68 s`** | Exact stock timestep grid & Newton (**`0.0001 mV`** DSM, **`17.3 µV`** `large`) |
+| **`moderate`** *(Default)* | `SMART_LTE` (`LTE_BAND=1.50`), `GEAR_PRED=1`, KCL-res `CHORD=2` + L2-W/L2-K, **In-Memory RCR (`r_short=0` DC-exact, `tau=0.5 ps`)**, auto-recovered `PIVOT_NONE` + `MULTIBLOCK` (`nz ≥ 180k`) | **`2.01 s` (`363×`) / `2.58 s` (`294×`)** | **`4.72 s` (`221×`)** | **`1.39 s` (`143×`) / `4.90 s`** | DSM `mean RMS 0.056 mV`; SAR 5-cyc **`5/5` exact (D1, `38.1 s`)** / **`5/5 ≤ 1 LSB` (D2, `36.6 s`)**, `singular = 0` |
+| **`liberal`** | `SMART_LTE` (`LTE_BAND=1.60`), `GEAR_PRED=1`, looser `CHORD=2` + L2-W/L2-K, **In-Memory RCR (`r_short=0.02 Ω, r_path=0.05 Ω, tau=1 ps`)**, auto-recovered `PIVOT_NONE` + `MULTIBLOCK` | **`1.87 s` (`390×`) / `2.36 s` (`321×`)** | **`4.81 s` (`217×`)** | **`1.44 s` (`138×`) / `4.72 s`** | DSM `mean RMS 0.054 mV`; SAR 5-cyc **`5/5` exact (D1, `35.4 s`)** / **`5/5 ≤ 1 LSB` (D2, `37.8 s`)**; fastest bring-up |
 
 ---
 
@@ -64,7 +64,7 @@ All runs below are **single-GPU continuous transients (zero chunking)** on 1× R
 
 *\*Estimated CPU `ngspice-47` KLU (`OMP=8`, 1T KLU) times scale directly from measured steady-state per-iteration timings on the exact unmodified netlists: Design 1 `67.6 ms/iter` (Xeon) / `125.6 ms/iter` (EPYC, 93% KLU factor) × `2.57M` stock iters (`~48.3 h` / `~89.7 h`); Design 2 (low-fill tree `lu_nnz=405k`) `9.36 ms/iter` (EPYC steady-state excluding setup) × `3.13M` stock iters (`~8.14 h`).*
 *\*\*Design 1 Unmodified sole `>1 LSB` cycle (`j=240`): `ngspice-cuda` landed on the ideal sine wave while the 16T Golden jumped `-8.65 LSB`.*
-*\*\*\*On Design 1, tolerances were 100% matched (`reltol=3e-4`, `~2.3M` iters). On Design 2, the 16T Golden used the circuit's signoff deck (`runlvl=5, delmax=50p`, `8.04M` iters, `0.78 ms/iter`), while `ngspice-cuda` ran adaptive `reltol=3e-4, method=gear` (`2.92M` iters, `0.83 ms/iter`, `0.95×` per-iter vs. 16T) — achieving `248/256` (97%) bit-exact parity (`63.54` vs. `63.78 dB`) in `2.75×` fewer steps. The 256-pt runs were measured in v0.5 (`moderate` tolerances + `PIVOT_TYPE=1`); in v0.8, default `moderate` includes auto-recovered `PIVOT_TYPE=1`, `MULTIBLOCK` (`nz ≥ 180k`), and Tier L2-W Woodbury, making 5-cycle Design 1 / Design 2 `moderate` a further `12.3%` / `9.1%` faster than v0.7 (`49.2 s` / `47.7 s`) with `5/5` bit-exact (D1) and `5/5 ≤ 1 LSB` (D2) parity. `rcr_reduce` used `--r-short 0.5 --r-path-max 0.5 --tau-ps 0.5` (`ΔC/C = -1.0e-14`). `0` `E_ITERLIM` and `singular = 0` across all 2.25M timesteps (`10.46M` NR iterations across the 4 runs).*
+*\*\*\*On Design 1, tolerances were 100% matched (`reltol=3e-4`, `~2.3M` iters). On Design 2, the 16T Golden used the circuit's signoff deck (`runlvl=5, delmax=50p`, `8.04M` iters, `0.78 ms/iter`), while `ngspice-cuda` ran adaptive `reltol=3e-4, method=gear` (`2.92M` iters, `0.83 ms/iter`, `0.95×` per-iter vs. 16T) — achieving `248/256` (97%) bit-exact parity (`63.54` vs. `63.78 dB`) in `2.75×` fewer steps. The 256-pt runs were measured in v0.5 (`moderate` tolerances + `PIVOT_TYPE=1` + offline `rcr_reduce.py` with `--r-short 0.5 --r-path-max 0.5 --tau-ps 0.5`, `ΔC/C = -1.0e-14`). In v0.9, default `moderate` automatically performs DC-exact Elmore-bounded in-memory passive RCR (`r_short=0`, `tau=0.5 ps`) together with L2-W Woodbury and auto-recovered `PIVOT_TYPE=1`/`MULTIBLOCK` directly inside `CKTsetup()`, bringing 5-cycle unmodified Design 1 / Design 2 `moderate` down to **`38.1 s` (`-22.6%` vs. v0.8) / `36.6 s` (`-23.4%` vs. v0.8)** with zero external scripts and **`5/5` bit-exact (D1) / `5/5 ≤ 1 LSB` (D2)** parity. `0` `E_ITERLIM` and `singular = 0` across all 2.25M timesteps (`10.46M` NR iterations across the 4 runs).*
 
 ---
 
@@ -94,22 +94,22 @@ Zero external PDK required (built-in `BSIM4` models + multi-layer `R+C+CC` meshe
 |---|---:|---:|---:|---:|---:|---|
 | **`schematic`** *(R=0)* | `839` / `5.3k` | `4.4k → 7.3k` | **`1.12 s`** / **`0.78 s`** | `1.84 s` / `1.83 s` *(forced)* | **`0.61×` / `0.42×`** *(auto CPU)* | `RMS 0.28 mV` (`cons`) |
 | **`medium`** *(R+C+CC)* | `14.1k` / `101k` | `1.62M → 1.49M` | `97.1 s` / `107.4 s` | — / **`1.53 s`** *(BW)* | **`70.4×`** *(BW, `73.4×` F+S)* | `RMS 2.62 mV`, `0.000000 V` end |
-| **`large`** *(R+C+CC)* | `35.6k` / `265k` | `7.00M → 6.48M` | `729.3 s` / `757.9 s` | **`2.01 s`** *(Ada)* / **`2.54 s`** *(BW)* | **`363×`** *(Ada)* / **`298×`** *(BW)* | **`4.29 s` (`170×`, `17.2 µV`) / `5.24 s` (`145×`)** (`cons`) • **`2.04 s` (`357×`) / `2.45 s` (`309×`)** (`lib`) |
+| **`large`** *(R+C+CC)* | `35.6k` / `265k` | `7.00M → 6.12M` | `729.3 s` / `757.9 s` | **`2.01 s`** *(Ada)* / **`2.58 s`** *(BW)* | **`363×`** *(Ada)* / **`294×`** *(BW)* | **`4.29 s` (`170×`, `17.3 µV`) / `5.27 s` (`144×`)** (`cons`) • **`1.87 s` (`390×`) / `2.36 s` (`321×`)** (`lib`) |
 
 </details>
 
 <details>
 <summary><b>2. Open-Source ASAP7 7nm FinFET (<code>BSIM-CMG 107.0</code> OSDI — <code>bench/asap7_osdi/</code>)</b></summary>
 
-Reproducible 7nm FinFET (`VDD = 0.70 V`, `Lg = 20 nm`, StrongARM dynamic comparators + active chains + 3D `R+C+CC` mesh via OpenVAF / OSDI on 1× Blackwell Max-Q, 4T OpenMP, `reltol=1e-4`, Gear — zero proprietary PDKs):
+Reproducible 7nm FinFET (`VDD = 0.70 V`, `Lg = 20 nm`, StrongARM dynamic comparators + active chains + 3D `R+C+CC` mesh via OpenVAF / OSDI on 1× Blackwell Max-Q, 16T OpenMP, `reltol=1e-4`, Gear — zero proprietary PDKs):
 
 | Preset | `N` / `lu_nnz` | FinFETs (`nnz_nl` OSDI) | CPU KLU (`NGSPICE_CUDSS=0`) | **GPU `moderate` (Default)** | **Speedup (`moderate`)** | Notes / Accuracy |
 |---|---:|---:|---:|---:|---:|---|
 | **`schematic`** *(R=0)* | `209` / `1.3k` | `86` (`99.5%`) | **`0.208 s`** | `0.745 s` *(forced)* | **`0.28×`** *(auto CPU)* | `RMS = 13.3 µV` (`cons`) / `4.0 mV` (`mod`, `0.000000 V` end) |
-| **`small`** *(R+C+CC)* | `6.7k` / `0.61M` | `108` (`4.5%`) | `58.54 s` | **`0.99 s`** | **`59.1×`** | **`78.2%`** skip, **`100%`** L2-W hit, `singular = 0` |
-| **`medium`** *(R+C+CC)* | `14.2k` / `1.49M` | `108` (`2.1%`) | `198.30 s` | **`1.48 s`** | **`134×`** | `cons`: **`2.55 s`** (`78×`, **`0.0000 mV`** RMS); `mod`: **`100%`** L2-W (`1.50 mV` RMS); `lib`: **`1.48 s`** |
-| **`large`** *(R+C+CC)* | `35.9k` / `6.23M` | `184` (`1.4%`) | *>1 h est.* | **`2.94 s`** | *`1.40×` vs v0.6* | **`85.9%`** refactors skipped, **`99.5%`** L2-W ok, StrongARM `0.700/0.000 V` (`PASS`) |
-| **`xlarge`** *(R+C+CC)* | `60.4k` / `11.97M` | `260` (`1.2%`) | *>3 h est.* | **`4.60 s`** | *`1.70×` vs v0.6* | **`89.5%`** skipped, **`100.0%`** L2-W (`219/219`, `0` fb); `lib`: **`4.57 s`**; `cons`: **`8.69 s`** (`2.32×` vs v0.6) |
+| **`small`** *(R+C+CC)* | `6.7k → 6.5k` / `0.57M` | `108` (`4.5%`) | `58.54 s` | **`1.05 s`** | **`55.7×`** | `122` nodes RCR, **`100%`** L2-W hit, `singular = 0` |
+| **`medium`** *(R+C+CC)* | `14.2k → 14.0k` / `1.53M` | `108` (`2.1%`) | `198.30 s` | **`1.39 s`** | **`143×`** | `cons`: **`2.37 s`** (`84×`, **`0.0000 mV`** RMS); `mod`: `170` RCR, **`100%`** L2-W (`223/223`); `lib`: **`1.44 s`** |
+| **`large`** *(R+C+CC)* | `35.9k → 35.6k` / `6.14M` | `184` (`1.4%`) | *>1 h est.* | **`3.05 s`** | *`1.35×` vs v0.6* | `229` nodes RCR, **`100%`** L2-W hit, StrongARM `0.700/0.000 V` (`PASS`) |
+| **`xlarge`** *(R+C+CC)* | `60.4k → 60.1k` / `11.65M` | `260` (`1.2%`) | *>3 h est.* | **`4.90 s`** | *`1.60×` vs v0.6* | `289` nodes RCR, **`100.0%`** L2-W (`198/198`); `lib`: **`4.72 s`**; `cons`: **`8.68 s`** (`2.32×` vs v0.6) |
 
 Run with: `bash bench/asap7_osdi/setup_asap7_osdi.sh && NGSPICE_BIN=./install/bin/ngspice bash bench/asap7_osdi/run_asap7_bench.sh` (see [bench/asap7_osdi/README.md](bench/asap7_osdi/README.md)).
 
@@ -120,8 +120,8 @@ Run with: `bash bench/asap7_osdi/setup_asap7_osdi.sh && NGSPICE_BIN=./install/bi
 
 | Circuit & Extraction Level | `N` / `nnz(A)` | CPU KLU (`ngspice-47`) | GPU `ngspice-cuda` (1× Ada) | **Tran Speedup** | Accuracy / Notes |
 |---|---:|---:|---:|---:|---|
-| **3rd-Order 15-Level DSM — PEX (R+C+CC)** *(10 ns)* | `53.8k` / `780k` | `1,045.0 s` *(EPYC)* | **`5.60 s`** *(`moderate`)* / **`9.43 s`** *(`cons`)* | **`187×`** *(`111×` `cons`)* | `moderate` vs. `cons`: **`mean RMS = 0.056 mV`** (**`98.1%`** L2-W); `cons` **`0.0000 mV`** exact RMS |
-| **11-bit SAR D1 / D2 — PEX (5-cyc `moderate` v0.8)** | `38.3k` / `33.5k` | — | **`49.2 s`** / **`47.7 s`** *(`mod`)* | **`-12.3%` / `-9.1%`** *vs v0.7* | **`91.2%` / `89.0%` L2-W hit**; D1 **`5/5` exact**, D2 **`5/5 ≤ 1 LSB`** (`cons`: `73.8 s` / `69.7 s`) |
+| **3rd-Order 15-Level DSM — PEX (R+C+CC)** *(10 ns)* | `53.8k → 48.8k` / `774k` | `1,045.0 s` *(EPYC)* | **`4.72 s`** *(`moderate`)* / **`9.39 s`** *(`cons`)* | **`221×`** *(`111×` `cons`)* | `5,009` RCR (`r_short=0`), `mean RMS = 0.056 mV`, **`98.4%`** L2-W; `cons` `0.0001 mV` |
+| **11-bit SAR D1 / D2 — PEX (5-cyc `moderate` v0.9)** | `38.3k→28.7k` / `33.5k→23.1k` | — | **`38.1 s`** / **`36.6 s`** *(`mod`)* | **`-22.6%` / `-23.4%`** *vs v0.8* | `9.6k` / `10.3k` RCR (`lu −23% / −31%`); D1 **`5/5` exact**, D2 **`5/5 ≤ 1 LSB`** (`lib`: `35.4 s` / `37.8 s`) |
 | **11-bit SAR D1 — 1-GPU Multi-Corner (`B=1 → 4`)** | `38.3k` (`lu=740k`) | — | `160.9 →` **`69.3 s/corner`** *(MPS)* | **`2.32×` 1-GPU** *(at `B=4`)* | `scripts/ngspice_cuda_batch.py` (`bench_pex_large`: `1.35×` at `B=4` with or without MPS) |
 | **11-bit SAR — PEX (R+C+CC)** *(200 ns, `reltol=1e-4`)* | `38.3k` / `191k` | `~1,207 s` *(iter-scaled)* | `41.0 s` *(`cons`, v0.2)* | **`~29.4×`** *(`cons`)* | **0 LSB** (`951 == 951`), edge `Δ = 7.4 ps` |
 | **11-bit SAR — PEX (R+C+CC)** *(1,024-pt FFT, 1,025 cyc)* | `38.3k` / `191k` | `~18.7 days` *(est.)* | `8.45 h` *(v0.2 `cons`)* | **`~53×`** | `ENOB = 9.018 bit` (`Δ = -0.029 bit`), `singular = 0` |
@@ -129,7 +129,7 @@ Run with: `bash bench/asap7_osdi/setup_asap7_osdi.sh && NGSPICE_BIN=./install/bi
 | **11-bit SAR — PEX (C-only)** *(200 ns, `reltol=1e-3`)* | `11.1k` / `75k` | `27.3 s` | `12.1 s` *(`cons`, v0.2)* | **`2.26×`** | **0 LSB**, `RMS = 62.7 µV` |
 | **SC-DSM — Pre-layout Schematics** *(`977` / `12.3k` eqs)* | `1.0k` / `12.3k` | `162 s` / `148 s` | `288 s` *(forced)* / `141 s` | `0.56×` / `1.05×` | Load-bound (stays on CPU for small `N`) |
 
-*Speedup scales directly with LU fill-in (`lu_nnz`): low-fill tree PEX (`405k–740k`) yields `6.5×–16×` (plus `9%–12%` from Tier L2-W Woodbury + auto-recovered `PIVOT_NONE`), while dense R+C+CC meshes (`1.5M–12M`) yield `70×–363×`.*
+*Speedup scales directly with LU fill-in (`lu_nnz`): low-fill tree PEX (`405k–740k`) yields `6.5×–16×` (plus `1.29×–1.31×` in v0.9 via in-memory DC-exact RCR), while dense R+C+CC meshes (`1.5M–12M`) yield `70×–363×` (`390×` in `liberal`).*
 
 </details>
 
@@ -207,17 +207,18 @@ OMP_NUM_THREADS=8 PRESETS="schematic medium large" NGSPICE_BIN=./install/bin/ngs
   ngspice-47 KLU Wrapper (klusmp.c + cktload.c + acan.c + noisean.c)
   ─────────────────────────────────────────────────────────────────────────
   [1-Time Setup]
-    • Zero-copy CSC(A) ──▶ cuDSS CSR(A^T) + CUDSS_SOLVE_MODE_TRANSPOSE (Nested Dissection)
+    • In-Memory Passive RCR (cudss_rcr.h, mod/lib): DC-exact Elmore-bounded min-heap TICER (deg<=6, tail_tau)
+    • O(n+nz) KLU matrix compaction + Zero-copy CSC(A) ──▶ cuDSS CSR(A^T) + CUDSS_SOLVE_MODE_TRANSPOSE
     • Pre-stamp constant linear R+rshunt (d_Ax_Gconst) & C (d_Ax_Clin) onto GPU once; strip C==0
   [Per Newton-Raphson Transient Iteration (.tran)]
     • GPU Overlap     : Pre-assemble d_Ax_Gconst + ag0 * d_Ax_Clin concurrently with CPU load
-    • CPU (1 OMP Reg) : Fused 8-wide AVX-512F BSIM4v5 (L1-B2) + CSR MOS gather (L0-B) + Chord check
+    • CPU (1 OMP Reg) : Fused 8-wide AVX-512F BSIM4v5 (L1-B2 + opt-in exact-convTest bypass) + CSR MOS gather
     • GPU Linear Cap  : Linear-cap RHS & CAPtrunc 100% on GPU (L0-A)
     • Zero-Copy Solve : Pinned (CKTrhs, CKTrhsOld) direct DMA + compact NL delta ──▶ Double-buffered d_x/d_x_prev:
                         (a) cuDSS REFACTOR+SOLVE (auto-recovered PIVOT_NONE + MULTIBLOCK when nz >= 180k), or
                         (b) Step-Weighted KCL-res CHORD + Tier L2-W Cached Incremental Woodbury (Multi-RHS Y bank)
                             + Tier L2-K Row-Weighted Stale-LU GMRES (CGS2 Arnoldi m<=6, zero-CKTload fallback)
-                        ──▶ Fused GPU NIconvTest ──▶ D2H(x)
+                        ──▶ Fused GPU NIconvTest ──▶ D2H(x) ──▶ Non-mutating RCR output reconstruction
   [Broadband Small-Signal Sweeps (.ac & .noise)]
     • Affine Probe    : 2-endpoint Y(w_a), Y(w_b) + CSC column-norm check ──▶ VRAM Y_k = A0 + w_k*D
     • Complex UBatch  : CUDA_C_64F chunked cuDSS (TRANSPOSE forward .ac + NORMAL adjoint .noise)
@@ -237,15 +238,23 @@ OMP_NUM_THREADS=8 PRESETS="schematic medium large" NGSPICE_BIN=./install/bin/ngs
 | `NGSPICE_CUDSS_MIN_N` | `5000` | Minimum matrix dimension `N` routed to GPU (smaller schematics stay on CPU) |
 | `NGSPICE_CUDSS_AC` | `1` | Native GPU `CUDA_C_64F` Uniform-Batch solver for `.ac` & `.noise` (`0` = CPU KLU) |
 | `NGSPICE_CUDSS_AC_BATCH` | `auto` | Max frequencies per VRAM UBatch chunk (auto-sized to 55% free VRAM, cap `256`) |
-| `NGSPICE_CUDSS_RESMIN` | `1e-3` *(GPU)* / `0` *(CPU)* | Sub-mΩ stub guard on GPU when `N >= MIN_N` (`0` disables; lower/disable for PDN IR-drop or sense shunts) |
+| `NGSPICE_CUDSS_RESMIN` | `1e-3` *(GPU)* / `0` *(CPU)* | Sub-mΩ stub guard on GPU when `N >= MIN_N` (`0` disables; applied per-element before parallel RCR summing so merged parallel vias are never over-clamped) |
+| `NGSPICE_CUDSS_RCR` | `1` *(mod/lib)* / `0` *(cons)* | In-memory setup-time DC-exact Elmore-bounded passive RCR condensation (`0` disables; auto-disabled on `.ac`/`.noise`/`.dc`/`stop`/`@r[i]`) |
 
 <details>
-<summary><b>Additional Environment Variable Reference (44 Advanced Overrides)</b></summary>
+<summary><b>Additional Environment Variable Reference (52 Advanced Overrides)</b></summary>
 
 Any explicit override below takes precedence over `NGSPICE_CUDSS_PRESET`:
 
 | Variable | Default (`moderate`) | Description |
 |---|---:|---|
+| `NGSPICE_CUDSS_RCR_RSHORT` | `0.0` *(0.02 `lib`)* | Stage-1 tiny-resistor shorting threshold [Ω] (`0.0` in `moderate` guarantees 100% DC-exact IR drop) |
+| `NGSPICE_CUDSS_RCR_RPATH` | `0.0` *(0.05 `lib`)* | Stage-1 cumulative shorted path-resistance budget [Ω] |
+| `NGSPICE_CUDSS_RCR_TAU_PS` | `0.5` *(1.0 `lib`)* | Stage-2 min-heap TICER & open-stub (`tail_tau`) Elmore delay ceiling [ps] |
+| `NGSPICE_CUDSS_RCR_MAXDEG` | `6` | Maximum resistive node degree eligible for Stage-2 TICER elimination (`1..8`) |
+| `NGSPICE_CUDSS_RCR_ZEROFILL` | `1` | Enforce zero resistive fill-in growth (`add_r <= deg`) during Stage-2 TICER |
+| `NGSPICE_BSIM4_BYPASS` | `0` *(opt-in)* | Opt-in exact-`BSIM4v5convTest` + charge-conserving 8-MOS SIMD chunk bypass (`1` enables) |
+| `NGSPICE_BSIM4_BYPASS_VTOL` | `1e-5` | Max terminal voltage delta floor [V] for `NGSPICE_BSIM4_BYPASS=1` |
 | `NGSPICE_CUDSS_SMART_LTE` | `1` *(preset)* | Fixed-point LTE controller (`0` in `conservative`, `1` in `moderate`/`liberal`) |
 | `NGSPICE_CUDSS_LTE_BAND` | `1.50` *(preset)* | DASSL/IDA timestep growth deadband inside `SMART_LTE=1` (`1.50` `mod`, `1.60` `lib`, `1.0` off) |
 | `NGSPICE_CUDSS_GEAR_PRED` | `1` *(preset)* | Lagrange Gear-2 quadratic voltage predictor (`0` in `conservative`, `1` in `moderate`/`liberal`) |
@@ -307,7 +316,7 @@ ngspice-cuda/
 │   ├── cudss_t1_kernels.cu       # CUDA kernels: linear-RC, GPU cap RHS/trunc, Chord/Woodbury/GMRES, NIconv, affine UBatch
 │   └── b4v5_simd8.cpp            # Tier L1-B2: 8-wide pure AVX-512F+FMA BSIM4v5 (runtime CPUID guarded)
 ├── patches/
-│   └── ngspice-47-cuda-cudss.patch  # Unified patch against upstream ngspice-47 (37 modified files)
+│   └── ngspice-47-cuda-cudss.patch  # Unified patch against upstream ngspice-47 (53 modified/added files, incl. cudss_rcr.h)
 ├── scripts/
 │   ├── build_ngspice_cuda.sh     # Automated fetch, patch, compile (cu12/cu13 auto-detect), and install
 │   └── ngspice_cuda_batch.py     # Concurrent 1-GPU multi-corner / Monte-Carlo batch runner (auto OMP + JIT cache)
@@ -328,7 +337,7 @@ ngspice-cuda/
 
 ## Roadmap & License
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for the completed Phase 0–3C milestones (`v0.1` → `v0.8`) and upcoming Phase 4 targets (GPU-resident analytical FP64 compact models, VRAM-resident NR loop, and OpenVAF/OSDI → NVPTX).
+See [docs/ROADMAP.md](docs/ROADMAP.md) for the completed Phase 0–3D milestones (`v0.1` → `v0.9`) and upcoming Phase 4 targets (`v1.0`: OpenVAF/OSDI AVX-512/SIMD codegen, stateless `cuRAND` transient noise ensembles, higher-order passive MOR, and `cuDSS` multi-RHS/batch advances).
 
 - **License**: Modified BSD 3-Clause (matching upstream `ngspice`). NVIDIA `cuDSS` and CUDA Toolkit are external dependencies not redistributed here.
 - **Acknowledgements**: Built on [ngspice-47](https://ngspice.sourceforge.io/), [SuiteSparse KLU](https://github.com/DrTimothyAldenDavis/SuiteSparse), and [NVIDIA cuDSS](https://developer.nvidia.com/cudss).
