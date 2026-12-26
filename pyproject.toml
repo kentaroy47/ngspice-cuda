@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pyngspice-cuda"
+version = "1.1.0"
+description = "Zero-parse in-process Python API for ngspice-cuda (libngspice.so + FP64 CUDA cuDSS)"
+readme = "README.md"
+license = { text = "BSD-3-Clause" }
+requires-python = ">=3.9"
+dependencies = []
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: BSD License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+]
+
+[project.urls]
+Repository = "https://github.com/kentaroy47/ngspice-cuda"
+Issues = "https://github.com/kentaroy47/ngspice-cuda/issues"
+
+[project.optional-dependencies]
+numpy = ["numpy>=1.20"]
+
+[tool.setuptools]
+package-dir = { "" = "python" }
+py-modules = ["pyngspice_cuda"]

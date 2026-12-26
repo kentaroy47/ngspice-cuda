@@ -3,6 +3,8 @@ install/
 bench_out/
 v1_test_out/
 batch_out/
+ci_build/
+ci_inst/
 *.dat
 *.raw
 *.log
@@ -11,6 +13,9 @@ batch_out/
 *.tar.gz
 *.o
 __pycache__/
-.venv/
+*.py[cod]
+*.egg-info/
+dist/
+.venv*
 venv*/
 jit_cache/

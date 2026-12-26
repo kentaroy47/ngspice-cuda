@@ -86,7 +86,7 @@
 - **15-Item Deep Code & Math Audit + Verified 3-Machine Results (`Ada` / `Blackwell x86-64-v3` / Non-CUDA CPU KLU)**:
   - Fixed all 7 P0 + 5 P1 + 3 P2 audit findings plus the degree-1 open-stub `tail_tau` Elmore tracking fix (`Test R3` 300-stage open tail: `c1200` RMS `19.03 mV → 0.106 mV`, `dt_sw` `+6.0 ps → -0.01 ps`, 50×10 mΩ parallel vias `1.799800 V` exact, `T1=0` `0.0000 mV` parity).
 
-## Phase 4 — 40× PDK Frontend, Flat-OMP OSDI, Unmodified 1-GPU 256-pt Milestone & Production Hardening (v1.0.0, Current Release)
+## Phase 4 — 40× PDK Frontend, Flat-OMP OSDI, Unmodified 1-GPU 256-pt Milestone & Production Hardening (v1.0.0, Completed)
 - **10×–40× Faster PDK Netlist Loader & Multi-Bin Parser (`inpcom.c`, `subckt.c`, `inp.c`)**:
   - Lazy `.lib` section `.include` expansion (with ngspice-exact `inp_stripcomments_line` parsing and line-1 `+` continuation stitching), $O(1)$ `NGHASHPTR` tokenizer in `inp_quote_params()`, $O(1)$ `add_to_sourcepath` + stock-precedence POSIX `stat()` fast-path (`CWD > user-sourcepath > dir`), and post-`.if`/post-`numparam` multi-bin `.model` deduplication (`NGSPICE_CUDSS_DEDUP_MODELS=1`, auto-disabled on `altermod`, 100% Monte Carlo `AGAUSS` safe).
   - Slashed **SKY130 15-Level DSM (`53.8k`, 10 ns) E2E wall time `6.89×` (`93.0 s → 13.5 s`)** (`load 70.8 → 1.79 s` [`40×`], `subckt 12.65 → 2.39 s`, `parse 10.40 → 0.83 s` [`12.6×`], `0.0000 mV` dedup parity) and **SKY130 SAR setup `10×` (`~24 s → 2.4–2.7 s`)**.
@@ -97,6 +97,14 @@
 - **Fresh 1-GPU Continuous Unmodified 256-Cycle SAR ADC PEX FFTs (Zero External Scripts, Default `NGSPICE_CUDSS=1`)**:
   - **Design 1 (`N=38.3k`, Full R+C+CC, 257 cyc)**: **`32.98 min`** (`-23.9%` vs. v0.5 unmod, **`1.36×` faster** than 16T Commercial High-Perf `44.9 min`, **`256/256 (100%) ≤ 1 LSB`**, `RMS 0.204 LSB`, `max 0.50 LSB`, `ΔENOB -0.030 b`, `singular = 0`).
   - **Design 2 (`N=33.5k`, 63.8 dB Hybrid RC-PEX, 258 cyc)**: **`34.67 min`** (`-13.8%` vs. v0.5 unmod, **`3.03×` faster** than 16T Commercial Signoff `104.9 min`, **`240/256` exact, `256/256 (100%) ≤ 1 LSB`**, `63.46` vs. `63.78 dB`, `SFDR 76.25` vs. `76.34 dB`, `singular = 0`).
+
+## Phase 4B — `libngspice.so`, `pyngspice-cuda`, `O(1)` `CKTunsetup`, CI & Docker (v1.1.0, Current Release)
+- **One-Command `libngspice.so` (`--with-ngshared`) + Zero-Parse Python API (`pyngspice-cuda`)**:
+  - Builds both `bin/ngspice` and self-contained `lib/libngspice.so` (`BUILD_CLI=1 BUILD_SHARED=1`, plus `USE_CUDA=0`), with exported `ngspice_cudss_reload_env()`, bidirectional dynamic `set_gpu()` / `set_preset()` switching (`reset=False` zero-parse default), immortal single-init `ngSpice_Init()` trampolines, multi-kwarg `altermod()`, direct zero-file NumPy `float64`/`complex128` vector readback, and automated `bench/test_pyngspice.py` suite.
+- **`O(1)` `CKTdltNNum()` Node Teardown (`cktdltn.c`, `cktsetup.c`)**:
+  - Eliminates upstream `ngspice-47`'s $O(N^2)$ `CKTnodes` singly-linked-list scan during `CKTunsetup()`, removing `~19.2 s/run` of teardown overhead on 53.8k-node PEX sweeps (`42.74 s` vs. `63.90 s` for 5× CLI on SKY130 DSM 5-temperature sweep = **`1.49×` 5-corner E2E / `1.71×` steady-state per corner**).
+- **Zero-GPU GitHub Actions CI & Multi-Stage `Dockerfile`**:
+  - Continuous verification of non-CUDA CPU KLU (`USE_CUDA=0`), `--disable-openmp` OSDI warnings, CUDA 12.6 `x86-64-v3` cross-compilation, object-level zero-`zmm` ABI checks, `pyngspice-cuda` wheel install, and Apptainer/Singularity-ready runtime Docker builds.
 
 ## Post-1.0 Research Directions (v1.x)
 *Empirical profiling across v0.9–v1.0 falsified several tempting single-GPU ideas on workstation GPUs (`1:64` FP64): moving `BSIM4v5` onto GPU hits an Amdahl ceiling (`12%–13.7%` of SAR runtime, `0%` of OSDI, and slower FP64 throughput than Xeon AVX-512F); `CUDSS_CONFIG_USE_CUDA_GRAPHS` yielded only `1.01×` on dynamic NR loops; and full passive Schur complement destroys sparsity (`lu_nnz` blowup). Post-1.0 work focuses strictly on high-leverage, solver-proven wins:*

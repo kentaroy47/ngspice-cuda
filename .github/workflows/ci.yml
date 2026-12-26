@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  cpu-nocuda-and-shared:
+    name: Non-CUDA CPU KLU + libngspice.so + pyngspice-cuda
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc g++ make patch curl tar bison flex python3 python3-numpy
+
+      - name: Build stock non-CUDA CLI + libngspice.so via build_ngspice_cuda.sh (USE_CUDA=0)
+        run: |
+          USE_CUDA=0 \
+          HOST_ARCH_FLAGS="-march=x86-64-v3" \
+          BUILD_ROOT="$GITHUB_WORKSPACE/ci_build" \
+          PREFIX="$GITHUB_WORKSPACE/ci_inst" \
+          BUILD_CLI=1 \
+          BUILD_SHARED=1 \
+          JOBS="$(nproc)" \
+          ./scripts/build_ngspice_cuda.sh
+
+      - name: Check --disable-openmp OSDI compilation (zero -Wunused-function)
+        run: |
+          gcc -O2 -Wall -Wextra -Werror=unused-function -DHAVE_CONFIG_H \
+            -Ici_build/build_obj/src/include -Ici_build/ngspice-47/src/include -Ici_build/ngspice-47/src/osdi \
+            -c ci_build/ngspice-47/src/osdi/osdiload.c -o ci_build/osdiload_noomp.o
+          gcc -O2 -Wall -Wextra -Werror=unused-function -DHAVE_CONFIG_H \
+            -Ici_build/build_obj/src/include -Ici_build/ngspice-47/src/include -Ici_build/ngspice-47/src/osdi \
+            -c ci_build/ngspice-47/src/osdi/osditrunc.c -o ci_build/osditrunc_noomp.o
+
+      - name: Run automated CLI verification suite (MODE=cpu)
+        run: |
+          NGSPICE_BIN="$GITHUB_WORKSPACE/ci_inst/bin/ngspice" \
+          WORK_DIR="$GITHUB_WORKSPACE/ci_build/v1_tests_cpu" \
+          MODE=cpu bash ./bench/run_v1_tests.sh
+
+      - name: Run pyngspice-cuda verification suite (MODE=cpu)
+        run: |
+          NGSPICE_LIB="$GITHUB_WORKSPACE/ci_inst/lib/libngspice.so" \
+          MODE=cpu python3 ./bench/test_pyngspice.py
+
+  cuda-cross-compile:
+    name: CUDA + cuDSS Cross-Compile (CLI + libngspice.so + wheel, x86-64-v3)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build deps, CUDA 12.6 toolkit & nvidia-cudss-cu12
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc g++ make patch curl tar bison flex python3 python3-pip python3-venv binutils ca-certificates gnupg
+          curl -fSLO --retry 5 --retry-delay 3 --retry-all-errors \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cuda-nvcc-12-6 cuda-cudart-dev-12-6
+          python3 -m venv .venv_ci
+          .venv_ci/bin/pip install --no-cache-dir nvidia-cudss-cu12 numpy setuptools
+
+      - name: Build CLI + libngspice.so via scripts/build_ngspice_cuda.sh
+        run: |
+          source .venv_ci/bin/activate
+          CUDA_HOME=/usr/local/cuda-12.6 \
+          CUDA_ARCH=89 \
+          HOST_ARCH_FLAGS="-march=x86-64-v3" \
+          BUILD_CLI=1 \
+          BUILD_SHARED=1 \
+          JOBS="$(nproc)" \
+          ./scripts/build_ngspice_cuda.sh
+
+      - name: Verify portable x86-64-v3 ABI, symbols, ldd, wheel install & CPU-mode runtime load
+        run: |
+          test -x ./install/bin/ngspice
+          test -f ./install/lib/libngspice.so
+
+          # 1. Verify zero AVX-512 (zmm) instructions in CPUID entry points / global ctors
+          ENTRY_ZMM=$(objdump -d ./build/b4v5_simd8_cli.o ./build/b4v5_simd8_shared.o | awk '/^[0-9a-f]+ </{fn=$2} /zmm/ && fn ~ /^<(BSIM4v5_simd8_load_omp_only|BSIM4v5_simd8_load_and_gather|_GLOBAL__sub_I_)/{c++} END{print c+0}')
+          echo "Unexpected zmm in b4v5_simd8 entry points / ctors: $ENTRY_ZMM"
+          test "$ENTRY_ZMM" -eq 0
+
+          # 2. Verify zero zmm instructions in every non-b4v5_simd8 object compiled into CLI and libngspice.so
+          OTHER_ZMM=$(find ./build/build_obj ./build/build_shared -name '*.o' -exec objdump -d {} + | grep -c 'zmm' || true)
+          echo "Unexpected zmm outside b4v5_simd8: $OTHER_ZMM"
+          test "$OTHER_ZMM" -eq 0
+
+          # 3. Verify exported libngspice.so symbols & zero unresolved shared dependencies
+          nm -D ./install/lib/libngspice.so | grep -q "ngSpice_Init"
+          nm -D ./install/lib/libngspice.so | grep -q "ngspice_cudss_reload_env"
+          ! ldd ./install/bin/ngspice | grep -q "not found"
+          ! ldd ./install/lib/libngspice.so | grep -q "not found"
+
+          # 4. Install pyngspice-cuda wheel & smoke-test CUDA-built binaries in CPU fallback mode
+          .venv_ci/bin/pip install --no-cache-dir --no-build-isolation .
+          NGSPICE_CUDSS=0 ./install/bin/ngspice --version
+          NGSPICE_LIB="$PWD/install/lib/libngspice.so" MODE=cpu .venv_ci/bin/python ./bench/test_pyngspice.py
+          echo "CUDA CLI + libngspice.so cross-compile & runtime load verification PASSED!"

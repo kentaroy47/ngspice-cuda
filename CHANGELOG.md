@@ -2,6 +2,23 @@
 
 All notable changes to `ngspice-cuda` are documented in this file.
 
+## [1.1.0] — 2026-12-26 (`libngspice.so` + `pyngspice-cuda` + O(1) `CKTunsetup` + CI + Docker)
+
+### Added & Improved
+- **Self-Contained `libngspice.so` (`--with-ngshared`) + Dynamic Runtime Reload (`scripts/build_ngspice_cuda.sh`, `cktsetup.c`, `klusmp.c`, `cudss_klu_hook.h`, `sharedspice.c`, `b4v5_simd8.cpp`, `b4v5ld.c`, `inpcom.c`, `cktload.c`)**:
+  - `scripts/build_ngspice_cuda.sh` now builds **both** `bin/ngspice` and `lib/libngspice.so` by default (`BUILD_CLI=1 BUILD_SHARED=1`), embedding `-fPIC` CUDA & SIMD8 objects strictly into `libngspice.la` (zero static-archive libtool warnings, zero `SHARED_MODULE` `fprintf` clashes, clean incremental reruns, modular CUDA `targets/` auto-detection, comma-separated `CUDA_ARCH`, and `USE_CUDA=0` stock CPU KLU build mode).
+  - Exported `__attribute__((visibility("default"))) ngspice_cudss_reload_env()` and keyed all runtime environment caches on `ngspice_ckt_cache_gen()` (plus fixed `cudss_ensure_global_init()` / `cudss_klu_analyze()` so in-process `NGSPICE_CUDSS=0 <-> 1` and `conservative <-> moderate <-> liberal` switching works in both directions with zero re-parse).
+- **Zero-Parse In-Process Python API (`python/pyngspice_cuda.py`, `pyproject.toml`, `bench/test_pyngspice.py`)**:
+  - Ships zero-dependency `NgspiceCudaSession` with immortal single-init `ngSpice_Init()` trampolines, active-session singleton safety, zero-parse in-process `alter()` (bus-bracket safe), multi-kwarg `altermod()`, `alterparam()`, `set_temp()`, dynamic `set_preset()` / `set_gpu()` (`reset=False` default so prior `alter`/`set_temp` mutations are preserved), silent-error log detection, nutmeg-safe `source()` quoting, and direct zero-file `float64`/`complex128` NumPy vector readback.
+  - Verified across Ada, Blackwell (`-march=x86-64-v3`), and non-CUDA CPU KLU (`bench/test_pyngspice.py` 5/5 PASS; genuine GPU `cuDSS` UBatch vs. CPU KLU `.ac`/`.noise` parity `2.06e-12` / `1.07e-12`).
+- **`O(1)` `CKTdltNNum()` Node Deletion During `CKTunsetup()` (`cktdltn.c`, `cktsetup.c`)**:
+  - Replaced upstream `ngspice-47`'s $O(N^2)$ singly-linked-list head-to-tail scan in `CKTdltNNum()` with a transient `CKTunsetup()`-scoped $O(1)$ prev-pointer lookup table, eliminating a `~19.2 s/run` teardown bottleneck on 53.8k-node SKY130 DSM PEX multi-corner sweeps (`~1,000×` faster `CKTunsetup`).
+  - Real-chip **5-temperature (`0–110 °C`) SKY130 DSM 53.8k PEX sweep** on 1× Ada (`moderate`): one-time `source()` `4.43 s` + `7.22–8.03 s/corner` = **`42.74 s` total vs. `63.90 s` for 5× CLI (`1.49×` faster 5-corner E2E; `1.71×` faster steady-state per corner)**.
+- **Zero-GPU GitHub Actions CI (`.github/workflows/ci.yml`) & Multi-Stage `Dockerfile`**:
+  - CI Job 1 builds non-CUDA CLI + `libngspice.so` (`USE_CUDA=0`), checks `--disable-openmp` OSDI zero-warning compilation, and runs both `bench/run_v1_tests.sh` and `bench/test_pyngspice.py` (`MODE=cpu`).
+  - CI Job 2 cross-compiles CUDA 12.6 + `nvidia-cudss-cu12` CLI + `libngspice.so` with `-march=x86-64-v3`, enforces object-level zero-`zmm` leak checks outside CPUID-guarded `b4v5_simd8`, verifies exported symbols and `ldd`, installs the `pyngspice-cuda` wheel, and smoke-tests runtime dynamic loading in CPU fallback mode.
+  - Multi-stage `Dockerfile` packages `ngspice` + `libngspice.so` + `pyngspice-cuda` wheel (in system `site-packages`) + `cuDSS` with dynamic `ldconfig` registration (compatible with Docker `--gpus all` and HPC Apptainer/Singularity `--nv --cleanenv`).
+
 ## [1.0.0] — 2026-12-26 (Production Release)
 
 ### Added & Improved

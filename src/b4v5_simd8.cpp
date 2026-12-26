@@ -471,6 +471,7 @@ static B4v5Simd8Plan &b4v5_get_plan() {
     return plan;
 }
 #define g_plan (b4v5_get_plan())
+static unsigned long long g_simd8_env_gen = 0;
 static int g_simd8_en = -1;
 static int g_simd8_verify = -1;
 static int g_simd8_verify_cnt = 0;
@@ -478,13 +479,16 @@ static int g_b4v5_bypass_en = -1;
 static double g_b4v5_bypass_vtol = 1.0e-7;
 
 static void b4v5_simd8_init_env() {
-    if (g_simd8_en >= 0) return;
+    unsigned long long cur_gen = ngspice_ckt_cache_gen();
+    if (g_simd8_en >= 0 && g_simd8_env_gen == cur_gen) return;
+    g_simd8_env_gen = cur_gen;
     const char *e = std::getenv("NGSPICE_BSIM4_SIMD8");
     g_simd8_en = (e && e[0] == '0') ? 0 : 1;
     const char *ev = std::getenv("NGSPICE_BSIM4_SIMD8_VERIFY");
     g_simd8_verify = (ev && ev[0] != '\0' && ev[0] != '0') ? 1 : 0;
     const char *eb = std::getenv("NGSPICE_BSIM4_BYPASS");
     g_b4v5_bypass_en = (eb && eb[0] == '0') ? 0 : 1;
+    g_b4v5_bypass_vtol = 1.0e-7;
     const char *ebv = std::getenv("NGSPICE_BSIM4_BYPASS_VTOL");
     if (ebv && ebv[0] != '\0') g_b4v5_bypass_vtol = std::atof(ebv);
 }
@@ -830,7 +834,7 @@ static void build_plan(BSIM4v5model *head, CKTcircuit *ckt, unsigned long long g
 
     const char *verb = std::getenv("NGSPICE_CUDSS_VERBOSE");
     if (verb && verb[0] != '\0' && verb[0] != '0') {
-        std::fprintf(stderr,
+        fprintf(stderr,
             "[ngspice-cuDSS L1-B2 AVX-512 BSIM4v5] plan built: %zu SIMD8 chunks (%zu MOS) + %zu fallback MOS\n",
             g_plan.chunks.size(), g_plan.chunks.size() * 8, g_plan.fallback.size());
     }
@@ -3108,7 +3112,7 @@ static void verify_chunk_against_scalar(B4v5Simd8Chunk *c, CKTcircuit *ckt, doub
             if (dr > max_rel) max_rel = dr;
             if (dr > 1.0e-9 && da > 1.0e-15) {
                 if (n_bad < 10) {
-                    std::fprintf(stderr, "  [SIMD8 MISMATCH] inst=%s mode=%d field=%s scalar=%.12e simd8=%.12e rel=%.2e\n",
+                    fprintf(stderr, "  [SIMD8 MISMATCH] inst=%s mode=%d field=%s scalar=%.12e simd8=%.12e rel=%.2e\n",
                         h->BSIM4v5name ? (const char*)h->BSIM4v5name : "?", h->BSIM4v5mode, fnames[f], sc_vals[l][f], sv[f], dr);
                 }
                 n_bad++;
@@ -3156,7 +3160,7 @@ static __attribute__((noinline)) int BSIM4v5_simd8_load_omp_only_avx512(
             if (e) error = e;
         }
         if (post_omp_fn) post_omp_fn(post_omp_ctx);
-        std::fprintf(stderr, "[ngspice-cuDSS L1-B2 VERIFY iter=%d] chunks=%d (%d MOS) max_rel=%.3e max_abs=%.3e mismatches=%d\n",
+        fprintf(stderr, "[ngspice-cuDSS L1-B2 VERIFY iter=%d] chunks=%d (%d MOS) max_rel=%.3e max_abs=%.3e mismatches=%d\n",
             g_simd8_verify_cnt, n_chunks, n_chunks * 8, max_rel, max_abs, n_bad);
         g_simd8_verify_cnt++;
         return error;

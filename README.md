@@ -1,8 +1,10 @@
 # ngspice-cuda
 
-**v1.0.0 — Up to 363× Faster Large R+C+CC PEX Transient, 60× Native `.ac`/`.noise`, and 40× Faster PDK Netlist Loading in `ngspice` via FP64 CUDA `cuDSS`**
+[![CI](https://github.com/kentaroy47/ngspice-cuda/actions/workflows/ci.yml/badge.svg)](https://github.com/kentaroy47/ngspice-cuda/actions/workflows/ci.yml)
 
-*大規模 R+C+CC ポストレイアウト PEX 過渡解析を CUDA（FP64）で最大 363 倍（ネイティブ `.ac`/`.noise` 最大 60 倍、PDK ネットリスト読込 40 倍）高速化する ngspice パッチセット（v1.0.0）*
+**v1.1.0 — Up to 363× Faster Large R+C+CC PEX Transient, 60× Native `.ac`/`.noise`, 40× Faster PDK Loading, and Zero-Parse Python API (`pyngspice-cuda`) in `ngspice` via FP64 CUDA `cuDSS`**
+
+*大規模 R+C+CC ポストレイアウト PEX 過渡解析を CUDA（FP64）で最大 363 倍（ネイティブ `.ac`/`.noise` 最大 60 倍、PDK ネットリスト読込 40 倍）高速化し、`libngspice.so`＋ゼロ再パース Python API（`pyngspice-cuda`）・Docker・CI を備えた ngspice パッチセット（v1.1.0）*
 
 `ngspice-cuda` is a drop-in CUDA sparse direct solver backend and frontend/host acceleration patchset for mainline [ngspice-47](https://ngspice.sourceforge.io/). It keeps `ngspice`'s analytical compact models (`BSIM4`, `OSDI`, `XSPICE`) untouched while offloading large post-layout parasitic networks to NVIDIA GPUs in IEEE-754 **FP64**.
 
@@ -14,7 +16,7 @@
 - **Up to 363× Faster FP64 PEX Transient**: Scales to unreduced `1.31M`-equation full-macro PEX in `4.6 GB` VRAM and beats 16-thread commercial parallel SPICE (`1.36×–3.03×`) on 100% unmodified 11-bit SAR ADC PEX netlists using a single GPU and zero external scripts.
 - **Up to 60× Faster Native `.ac` & `.noise`**: Offloads broadband sweeps (`CUDA_C_64F` Uniform-Batch with affine `Y(ω) = A₀ + ωD` assembly) and fixes upstream KLU `.noise` support for both GPU and stock non-CUDA CPU builds.
 - **40× Faster PDK Frontend & Fast Device Evaluation**: Lazy `.lib` section loading, post-`.if`/post-`numparam` multi-bin `.model` deduplication (`0.0000 mV` diff, Monte Carlo `AGAUSS` & `altermod` safe), flat-OpenMP OSDI FinFET evaluation, and 8-wide AVX-512F `BSIM4v5`.
-- **Drop-In Presets & Self-Contained Verification**: Unified `conservative` / `moderate` (default) / `liberal` presets, in-memory DC-exact passive RCR condensation (`r_short=0`), and a zero-PDK automated test suite (`bench/run_v1_tests.sh`). See [CHANGELOG.md](CHANGELOG.md) for full release history.
+- **Drop-In Presets, `pyngspice-cuda`, Docker & CI**: Unified `conservative` / `moderate` (default) / `liberal` presets, in-memory DC-exact passive RCR condensation (`r_short=0`), self-contained `libngspice.so` + zero-parse **`pyngspice-cuda`** Python API (`1.49×` 5-corner / `1.71×` steady-state per-corner E2E speedup vs. CLI on 53.8k SKY130 DSM PEX, backed by an `O(1)` `CKTdltNNum` fix that eliminates upstream `ngspice`'s `19.2 s` $O(N^2)$ `CKTunsetup` bottleneck), multi-stage `Dockerfile`, GitHub Actions CI, and zero-PDK verification suites (`bench/run_v1_tests.sh`, `bench/test_pyngspice.py`). See [CHANGELOG.md](CHANGELOG.md) for full release history.
 
 ---
 
@@ -44,11 +46,46 @@ Hardware: **Ada** = Xeon w5-3535X + 1× RTX 6000 Ada 48 GB; **Blackwell (BW)** =
   pip install nvidia-cudss-cu13   # or nvidia-cudss-cu12 for CUDA 12
   ```
 
-### One-Command Build
+### One-Command Build (CLI + `libngspice.so`)
 ```bash
 # Auto-detects CUDSS_ROOT from python3 site-packages (or pass CUDSS_ROOT=/path/to/cudss).
-# Optional: CUDA_ARCH=89|120 for cross-compile; HOST_ARCH_FLAGS="-march=x86-64-v3" for portable cluster builds.
+# Builds BOTH ./install/bin/ngspice AND ./install/lib/libngspice.so by default.
+# Optional: CUDA_ARCH=89|80,89,90; HOST_ARCH_FLAGS="-march=x86-64-v3" for portable clusters;
+#           USE_CUDA=0 for stock CPU KLU; BUILD_CLI=0 BUILD_SHARED=1 for libngspice.so only.
 CUDA_HOME=/usr/local/cuda ./scripts/build_ngspice_cuda.sh
+```
+
+### Zero-Parse Python API (`pyngspice-cuda`)
+Install the zero-dependency Python wrapper (`pip install .` or `PYTHONPATH=./python`) to load large PEX decks & PDKs once into `libngspice.so` and run in-process `alter` / `altermod` / `set_temp` / `tran` / `ac` / `noise` sweeps with direct NumPy vector readback (zero disk I/O, zero re-parse):
+
+```python
+from pyngspice_cuda import NgspiceCudaSession
+
+with NgspiceCudaSession(preset="moderate", use_gpu=True, omp_threads=16) as sim:
+    sim.source("your_pex_deck.cir")                  # Parse netlist & PDK once
+    for temp_c in (0.0, 27.0, 55.0, 85.0, 110.0):    # In-process sweep (zero re-parse)
+        sim.set_temp(temp_c)                         # or sim.alter("vdd", 1.65)
+        sim.tran("0.5n", "10n")
+        t, vout = sim.vector("time"), sim.vector("v(out)")
+        sim.destroy_plots()
+```
+
+*Measured on Ada (1 GPU, `moderate`) across a 5-temperature sweep (`0–110 °C`) of the 53.8k-node SKY130 DSM PEX: `source()` = `4.43 s`, subsequent corners = `7.22–7.71 s` (`42.7 s` total vs. `63.9 s` for 5× CLI = **`1.49×` faster 5-corner E2E**, **`1.71×` faster steady-state per corner**).*
+
+### Docker / Apptainer (HPC Clusters)
+```bash
+# Build portable Volta..Blackwell runtime image (CLI + libngspice.so + pyngspice-cuda + cuDSS):
+docker build -t ngspice-cuda:1.1.0 .
+# Or target a specific GPU architecture for faster builds (e.g., Ada=89, Hopper=90):
+docker build --build-arg CUDA_ARCH=89 -t ngspice-cuda:1.1.0-sm89 .
+
+# Run on a GPU workstation:
+docker run --rm --gpus all -v "$PWD:/work" -w /work ngspice-cuda:1.1.0 \
+  ngspice -b your_pex_deck.cir
+
+# Run on Slurm / LSF HPC clusters via Apptainer / Singularity (ldconfig baked in, survives --cleanenv):
+apptainer build ngspice-cuda.sif docker-daemon://ngspice-cuda:1.1.0
+apptainer exec --nv --cleanenv ngspice-cuda.sif ngspice -b your_pex_deck.cir
 ```
 
 ### Run Your Own Netlist
@@ -71,10 +108,13 @@ OMP_NUM_THREADS=8 NGSPICE_CUDSS=0 ./install/bin/ngspice -b your_pex_deck.cir
 
 ### Run the Automated Verification & Benchmark Suites
 ```bash
-# 1. Self-contained automated verification suite (zero PDK required; ~15 s):
+# 1. Self-contained CLI verification suite (zero PDK required; ~15 s):
 NGSPICE_BIN=./install/bin/ngspice ./bench/run_v1_tests.sh
 
-# 2. PDK-free CPU KLU vs. GPU cuDSS benchmark suite:
+# 2. Self-contained pyngspice-cuda / libngspice.so verification suite (GPU + CPU modes):
+NGSPICE_LIB=./install/lib/libngspice.so python3 ./bench/test_pyngspice.py
+
+# 3. PDK-free CPU KLU vs. GPU cuDSS benchmark suite:
 OMP_NUM_THREADS=8 NGSPICE_BIN=./install/bin/ngspice ./bench/run_bench.sh
 # Add the 35.6k-eq large preset (~12 min CPU KLU vs. ~2.0–2.5 s GPU):
 OMP_NUM_THREADS=8 PRESETS="schematic medium large" NGSPICE_BIN=./install/bin/ngspice ./bench/run_bench.sh
@@ -308,17 +348,22 @@ Any explicit override below takes precedence over `NGSPICE_CUDSS_PRESET`:
 
 ```text
 ngspice-cuda/
+├── .github/workflows/
+│   └── ci.yml                    # Zero-GPU GitHub Actions CI (non-CUDA CPU + CUDA x86-64-v3 ABI/wheel checks)
 ├── src/
 │   ├── cudss_klu_hook.h          # cuDSS FP64 real + CUDA_C_64F UBatch backend, Tier-1/L0/L2/L2-K/L2-W engine
 │   ├── cudss_t1_kernels.cu       # CUDA kernels: linear-RC, GPU cap RHS/trunc, Chord/Woodbury/GMRES, NIconv, affine UBatch
 │   └── b4v5_simd8.cpp            # Tier L1-B2: 8-wide pure AVX-512F+FMA BSIM4v5 (runtime CPUID guarded)
 ├── patches/
-│   └── ngspice-47-cuda-cudss.patch  # Unified patch against upstream ngspice-47 (59 modified/added files, incl. cudss_rcr.h)
+│   └── ngspice-47-cuda-cudss.patch  # Unified patch against upstream ngspice-47 (61 modified/added files, incl. cudss_rcr.h)
+├── python/
+│   └── pyngspice_cuda.py         # Zero-dependency in-process Python API for libngspice.so (direct NumPy readback)
 ├── scripts/
-│   ├── build_ngspice_cuda.sh     # Automated fetch, patch, compile (cu12/cu13 auto-detect), and install
+│   ├── build_ngspice_cuda.sh     # One-command CLI + libngspice.so builder (CUDA cu12/cu13 auto-detect + USE_CUDA=0)
 │   └── ngspice_cuda_batch.py     # Concurrent 1-GPU multi-corner / Monte-Carlo batch runner (auto OMP + JIT cache)
 ├── bench/
-│   ├── run_v1_tests.sh           # Self-contained v1.0.0 automated verification suite (zero PDK required)
+│   ├── run_v1_tests.sh           # Self-contained CLI automated verification suite (zero PDK required)
+│   ├── test_pyngspice.py         # Automated pyngspice-cuda / libngspice.so verification suite (GPU & CPU modes)
 │   ├── gen_pex_bench.py          # Zero-PDK CMOS + 3D R+C+CC PEX netlist generator
 │   ├── run_bench.sh              # End-to-end CPU KLU vs. GPU cuDSS benchmark & accuracy verifier
 │   ├── verify_waveforms.py       # Uniform-grid waveform max/RMS diff checker
@@ -327,8 +372,10 @@ ngspice-cuda/
 ├── examples/
 │   └── noise_ubatch/             # Standalone CUDA_C_64F Uniform-Batch .noise reference prototype
 ├── docs/
-│   └── ROADMAP.md                # Phased development roadmap (v0.1.0 → v1.0.0 & v1.x)
-├── CHANGELOG.md                  # Full version history (v0.1.0 → v1.0.0)
+│   └── ROADMAP.md                # Phased development roadmap (v0.1.0 → v1.1.0 & v1.x)
+├── Dockerfile                    # Multi-stage CUDA 12.6 + cuDSS + CLI + libngspice.so + pyngspice-cuda image
+├── pyproject.toml                # PEP-621 packaging metadata for pyngspice-cuda
+├── CHANGELOG.md                  # Full version history (v0.1.0 → v1.1.0)
 └── LICENSE                       # Modified BSD 3-Clause (matching ngspice)
 ```
 

@@ -589,14 +589,14 @@ static double cudss_env_double(const char *name, double def_val)
 
 static int cudss_ensure_global_init(int verbose)
 {
+    /* Always honor runtime NGSPICE_CUDSS=0 toggle dynamically (essential for
+     * libngspice.so / pyngspice-cuda) without permanently latching GPU off. */
+    if (!cudss_env_int("NGSPICE_CUDSS", 1))
+        return 0;
+
     if (g_cudss_global_init_done)
         return g_cudss_global_ok;
     g_cudss_global_init_done = 1;
-
-    if (!cudss_env_int("NGSPICE_CUDSS", 1)) {
-        g_cudss_global_ok = 0;
-        return 0;
-    }
 
     int dev_count = 0;
     cudaError_t ce = cudaGetDeviceCount(&dev_count);
@@ -1058,8 +1058,11 @@ static int cudss_klu_analyze(KLUmatrix *km)
 
     if (!km || km->KLUmatrixN == 0 || km->KLUmatrixNZ == 0)
         return -1;
-    if ((int) km->KLUmatrixN < min_n)
+    if (!cudss_env_int("NGSPICE_CUDSS", 1) || (int) km->KLUmatrixN < min_n) {
+        if (km->CUDSSctx != NULL)
+            cudss_klu_destroy(km);
         return -1;
+    }
     if (km->CUDSSctx != NULL) {
         CudssKluCtx *existing = (CudssKluCtx *) km->CUDSSctx;
         if (existing->analyzed) return 0;
