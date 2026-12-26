@@ -31,14 +31,18 @@ jobs:
           JOBS="$(nproc)" \
           ./scripts/build_ngspice_cuda.sh
 
-      - name: Check --disable-openmp OSDI compilation (zero -Wunused-function)
+      - name: Check true --disable-openmp OSDI compilation & exported libngspice symbols
         run: |
-          gcc -O2 -Wall -Wextra -Werror=unused-function -DHAVE_CONFIG_H \
-            -Ici_build/build_obj/src/include -Ici_build/ngspice-47/src/include -Ici_build/ngspice-47/src/osdi \
-            -c ci_build/ngspice-47/src/osdi/osdiload.c -o ci_build/osdiload_noomp.o
-          gcc -O2 -Wall -Wextra -Werror=unused-function -DHAVE_CONFIG_H \
-            -Ici_build/build_obj/src/include -Ici_build/ngspice-47/src/include -Ici_build/ngspice-47/src/osdi \
-            -c ci_build/ngspice-47/src/osdi/osditrunc.c -o ci_build/osditrunc_noomp.o
+          nm -D ci_inst/lib/libngspice.so | grep -q "ngSpice_Init"
+          nm -D ci_inst/lib/libngspice.so | grep -q "ngSpice_Reset"
+          mkdir -p ci_build/noomp_inc/ngspice
+          sed '/#define USE_OMP/d' ci_build/build_obj/src/include/ngspice/config.h > ci_build/noomp_inc/ngspice/config.h
+          for src in osdiload.c osditrunc.c osdisetup.c osdiinit.c; do
+            gcc -O2 -Wall -Wextra -Werror -DHAVE_CONFIG_H \
+              -Ici_build/noomp_inc -Ici_build/build_obj/src/include \
+              -Ici_build/ngspice-47/src/include -Ici_build/ngspice-47/src/osdi \
+              -c "ci_build/ngspice-47/src/osdi/$src" -o "ci_build/${src%.c}_noomp.o"
+          done
 
       - name: Run automated CLI verification suite (MODE=cpu)
         run: |
@@ -98,6 +102,7 @@ jobs:
 
           # 3. Verify exported libngspice.so symbols & zero unresolved shared dependencies
           nm -D ./install/lib/libngspice.so | grep -q "ngSpice_Init"
+          nm -D ./install/lib/libngspice.so | grep -q "ngSpice_Reset"
           nm -D ./install/lib/libngspice.so | grep -q "ngspice_cudss_reload_env"
           ! ldd ./install/bin/ngspice | grep -q "not found"
           ! ldd ./install/lib/libngspice.so | grep -q "not found"
@@ -107,3 +112,92 @@ jobs:
           NGSPICE_CUDSS=0 ./install/bin/ngspice --version
           NGSPICE_LIB="$PWD/install/lib/libngspice.so" MODE=cpu .venv_ci/bin/python ./bench/test_pyngspice.py
           echo "CUDA CLI + libngspice.so cross-compile & runtime load verification PASSED!"
+
+  pre-master-48-and-upstream-prs:
+    name: pre-master-48 Patch + Standalone Pure-C Upstream PRs (CPU KLU)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & autotools dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc g++ make patch git autoconf automake libtool bison flex python3 python3-numpy
+
+      - name: Fetch pinned upstream pre-master-48 and verify full ngspice-cuda patch dry-run
+        run: |
+          mkdir -p ci_pm48_orig && cd ci_pm48_orig
+          git init -q
+          git remote add origin https://github.com/ngspice/ngspice.git
+          git fetch --depth 1 origin 5314f2386530dcdff888e28e62dd18fd4892a9c0
+          git checkout -q FETCH_HEAD
+          patch --dry-run -p1 < "$GITHUB_WORKSPACE/patches/ngspice-pre-master-48-cuda-cudss.patch"
+
+      - name: Check each upstream PR patch individually, stack all 5, build with default flags & verify (MODE=cpu)
+        run: |
+          cd ci_pm48_orig
+          # 1. Verify each standalone upstream PR patch applies cleanly on its own (zero whitespace/offset errors)
+          for p in "$GITHUB_WORKSPACE"/patches/upstream_prs/000*.patch; do
+            echo "Individual git apply --check: $(basename "$p")"
+            git apply --check --whitespace=error "$p"
+          done
+          # 2. Apply full 5-patch stack cleanly
+          for p in "$GITHUB_WORKSPACE"/patches/upstream_prs/000*.patch; do
+            echo "Applying $(basename "$p")..."
+            git apply --whitespace=error "$p"
+          done
+          ./autogen.sh
+          mkdir -p "$GITHUB_WORKSPACE/ci_pm48_bld" && cd "$GITHUB_WORKSPACE/ci_pm48_bld"
+          # Configure WITHOUT overriding CFLAGS so upstream configure.ac's strict warning flags run live
+          "$GITHUB_WORKSPACE/ci_pm48_orig/configure" \
+            --prefix="$GITHUB_WORKSPACE/ci_pm48_inst" \
+            --enable-klu --enable-openmp --enable-osdi --enable-xspice --enable-cider \
+            --disable-debug --without-x --without-readline
+          make -j"$(nproc)"
+          make install
+          # 3. Verify zero strict prototype/extern/redecl/unused warnings on every touched C file
+          for f in \
+            src/spicelib/analysis/cktdltn.c \
+            src/spicelib/analysis/cktsetup.c \
+            src/spicelib/analysis/cktdltm.c \
+            src/spicelib/analysis/cktdest.c \
+            src/osdi/osdiload.c \
+            src/osdi/osditrunc.c \
+            src/osdi/osdisetup.c \
+            src/osdi/osdiinit.c \
+            src/frontend/inpcom.c \
+            src/frontend/subckt.c; do
+            dir="$(dirname "$f")"
+            gcc -O2 -fopenmp -DHAVE_CONFIG_H \
+              -Wall -Wextra -Wmissing-prototypes -Wstrict-prototypes -Wnested-externs -Wredundant-decls \
+              -Werror=missing-prototypes -Werror=strict-prototypes -Werror=nested-externs -Werror=redundant-decls -Werror=unused-function \
+              -I"$GITHUB_WORKSPACE/ci_pm48_bld/src/include" \
+              -I"$GITHUB_WORKSPACE/ci_pm48_orig/src/include" \
+              -I"$GITHUB_WORKSPACE/ci_pm48_orig/$dir" \
+              -c "$GITHUB_WORKSPACE/ci_pm48_orig/$f" -o /tmp/pr_warn_check.o
+          done
+          # inp.c & spiceif.c carry pre-existing upstream nested-extern/redecl lines (Copy_of_argv/optind); verify zero prototype/unused errors
+          for f in src/frontend/inp.c src/frontend/spiceif.c; do
+            gcc -O2 -fopenmp -DHAVE_CONFIG_H \
+              -Wall -Wextra -Wmissing-prototypes -Wstrict-prototypes \
+              -Werror=missing-prototypes -Werror=strict-prototypes -Werror=unused-function \
+              -I"$GITHUB_WORKSPACE/ci_pm48_bld/src/include" \
+              -I"$GITHUB_WORKSPACE/ci_pm48_orig/src/include" \
+              -I"$GITHUB_WORKSPACE/ci_pm48_orig/src/frontend" \
+              -c "$GITHUB_WORKSPACE/ci_pm48_orig/$f" -o /tmp/pr_warn_check.o
+          done
+          # 4. Verify true --disable-openmp (!USE_OMP) OSDI compilation with -Werror
+          mkdir -p noomp_inc/ngspice
+          sed '/#define USE_OMP/d' "$GITHUB_WORKSPACE/ci_pm48_bld/src/include/ngspice/config.h" > noomp_inc/ngspice/config.h
+          for src in osdiload.c osditrunc.c osdisetup.c osdiinit.c; do
+            gcc -O2 -Wall -Wextra -Werror -DHAVE_CONFIG_H \
+              -Inoomp_inc \
+              -I"$GITHUB_WORKSPACE/ci_pm48_bld/src/include" \
+              -I"$GITHUB_WORKSPACE/ci_pm48_orig/src/include" \
+              -I"$GITHUB_WORKSPACE/ci_pm48_orig/src/osdi" \
+              -c "$GITHUB_WORKSPACE/ci_pm48_orig/src/osdi/$src" -o "${src%.c}_noomp.o"
+          done
+          NGSPICE_BIN="$GITHUB_WORKSPACE/ci_pm48_inst/bin/ngspice" \
+          WORK_DIR="$GITHUB_WORKSPACE/ci_pm48_tests" \
+          MODE=cpu bash "$GITHUB_WORKSPACE/bench/run_v1_tests.sh"

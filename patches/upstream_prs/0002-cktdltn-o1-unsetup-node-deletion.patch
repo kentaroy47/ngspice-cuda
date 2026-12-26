@@ -1,0 +1,176 @@
+From 7984381bc2d78e6826682177ba3959c9a6c8ab50 Mon Sep 17 00:00:00 2001
+From: Kentaro Yoshioka <kentaroy47@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:00:11 +0900
+Subject: [PATCH 2/5] cktdltn: O(1) internal node deletion during CKTunsetup()
+
+CKTdltNNum() previously walked ckt->CKTnodes linearly from the head for
+every internal device node deleted during CKTunsetup(). On post-layout
+circuits with tens of thousands of MOS internal drain/source/gate nodes,
+this O(N^2) traversal consumes ~19 s per teardown in multi-corner,
+alter, and shared-library sweeps.
+
+Build a transient prev-pointer lookup table scoped strictly to
+CKTunsetup() via CKTdltBeginUnsetup() / CKTdltEndUnsetup() (using
+TMALLOC/tfree), falling back to starting at prev_CKTlastNode->next when
+called outside CKTunsetup(), and guard against NULL prev_CKTlastNode.
+---
+ src/include/ngspice/cktdefs.h    |  2 +
+ src/spicelib/analysis/cktdltn.c  | 98 +++++++++++++++++++++++++++++---
+ src/spicelib/analysis/cktsetup.c |  2 +
+ 3 files changed, 95 insertions(+), 7 deletions(-)
+
+diff --git a/src/include/ngspice/cktdefs.h b/src/include/ngspice/cktdefs.h
+index c4bee32..46e81d0 100644
+--- a/src/include/ngspice/cktdefs.h
++++ b/src/include/ngspice/cktdefs.h
+@@ -373,6 +373,8 @@ extern int CKTdltAnal(void *, void *, void *);
+ extern int CKTdltInst(CKTcircuit *, void *);
+ extern int CKTdltMod(CKTcircuit *, GENmodel *);
+ extern int CKTdltNNum(CKTcircuit *, int);
++extern void CKTdltBeginUnsetup(CKTcircuit *);
++extern void CKTdltEndUnsetup(void);
+ extern int CKTdltNod(CKTcircuit *, CKTnode *);
+ extern int CKTdoJob(CKTcircuit *, int , TSKtask *);
+ extern void CKTdump(CKTcircuit *, double, runDesc *);
+diff --git a/src/spicelib/analysis/cktdltn.c b/src/spicelib/analysis/cktdltn.c
+index 8e7c5e2..811b507 100644
+--- a/src/spicelib/analysis/cktdltn.c
++++ b/src/spicelib/analysis/cktdltn.c
+@@ -17,13 +17,68 @@ CKTdltNod(CKTcircuit* ckt, CKTnode* node)
+     return CKTdltNNum(ckt, node->number);
+ }
+ 
++/* Transient O(1) prev-pointer lookup table scoped strictly to CKTunsetup().
++ * Eliminates O(N^2) singly-linked-list scans when unsetting tens of thousands
++ * of internal MOS/device nodes during multi-corner / alter / libngspice sweeps. */
++static CKTcircuit *dlt_cache_ckt = NULL;
++static CKTnode **dlt_prev_tbl = NULL;
++static int dlt_base = 0;
++static int dlt_span = 0;
++
++void
++CKTdltEndUnsetup(void)
++{
++    tfree(dlt_prev_tbl);
++    dlt_cache_ckt = NULL;
++    dlt_base = 0;
++    dlt_span = 0;
++}
++
++void
++CKTdltBeginUnsetup(CKTcircuit *ckt)
++{
++    int base, max_num, span;
++    CKTnode *n, *prev;
++    CKTnode **tbl;
++
++    CKTdltEndUnsetup();
++    if (!ckt || !ckt->prev_CKTlastNode || !ckt->prev_CKTlastNode->next)
++        return;
++
++    base = ckt->prev_CKTlastNode->number + 1;
++    max_num = base - 1;
++    for (n = ckt->prev_CKTlastNode->next; n; n = n->next) {
++        if (n->number > max_num)
++            max_num = n->number;
++    }
++    if (max_num < base)
++        return;
++
++    span = max_num - base + 1;
++    tbl = TMALLOC(CKTnode *, (size_t) span);
++    if (!tbl)
++        return;
++
++    prev = ckt->prev_CKTlastNode;
++    for (n = prev->next; n; prev = n, n = n->next) {
++        if (n->number >= base && n->number <= max_num)
++            tbl[n->number - base] = prev;
++    }
++
++    dlt_cache_ckt = ckt;
++    dlt_prev_tbl = tbl;
++    dlt_base = base;
++    dlt_span = span;
++}
++
+ int
+ CKTdltNNum(CKTcircuit* ckt, int num)
+ {
+-    CKTnode* n, * prev, * node;
++    CKTnode* n, * prev, * node, * p;
+     int	error;
+ 
+-    if (!ckt->prev_CKTlastNode->number || num <= ckt->prev_CKTlastNode->number) {
++    if (!ckt->prev_CKTlastNode || !ckt->prev_CKTlastNode->number ||
++        num <= ckt->prev_CKTlastNode->number) {
+         fprintf(stderr, "Internal Error: CKTdltNNum() removing a non device-local node, this will cause serious problems, please report this issue !\n");
+         controlled_exit(EXIT_FAILURE);
+     }
+@@ -31,12 +86,41 @@ CKTdltNNum(CKTcircuit* ckt, int num)
+     prev = NULL;
+     node = NULL;
+ 
+-    for (n = ckt->CKTnodes; n; n = n->next) {
+-        if (n->number == num) {
+-            node = n;
+-            break;
++    if (dlt_prev_tbl && dlt_cache_ckt == ckt &&
++        num >= dlt_base && num < dlt_base + dlt_span) {
++        p = dlt_prev_tbl[num - dlt_base];
++        if (!p)
++            return OK;
++        if (p->next && p->next->number == num) {
++            prev = p;
++            node = p->next;
++            dlt_prev_tbl[num - dlt_base] = NULL;
++            if (node->next &&
++                node->next->number >= dlt_base &&
++                node->next->number < dlt_base + dlt_span) {
++                dlt_prev_tbl[node->next->number - dlt_base] = prev;
++            }
++        }
++    }
++
++    if (!node) {
++        /* Start at prev_CKTlastNode->next first (O(1) for ascending unsetup outside cache) */
++        prev = ckt->prev_CKTlastNode;
++        for (n = prev->next; n; prev = n, n = n->next) {
++            if (n->number == num) {
++                node = n;
++                break;
++            }
++        }
++        if (!node) {
++            prev = NULL;
++            for (n = ckt->CKTnodes; n && n != ckt->prev_CKTlastNode->next; prev = n, n = n->next) {
++                if (n->number == num) {
++                    node = n;
++                    break;
++                }
++            }
+         }
+-        prev = n;
+     }
+ 
+     if (!node)
+diff --git a/src/spicelib/analysis/cktsetup.c b/src/spicelib/analysis/cktsetup.c
+index 1b5eb71..166c17a 100644
+--- a/src/spicelib/analysis/cktsetup.c
++++ b/src/spicelib/analysis/cktsetup.c
+@@ -165,6 +165,7 @@ CKTunsetup(CKTcircuit *ckt)
+         }
+     }
+ 
++    CKTdltBeginUnsetup(ckt);
+     for (i=0;i<DEVmaxnum;i++) {
+         if ( DEVices[i] && DEVices[i]->DEVunsetup && ckt->CKThead[i] ) {
+             e2 = DEVices[i]->DEVunsetup (ckt->CKThead[i], ckt);
+@@ -172,6 +173,7 @@ CKTunsetup(CKTcircuit *ckt)
+                 error = e2;
+         }
+     }
++    CKTdltEndUnsetup();
+ 
+     if (ckt->prev_CKTlastNode != ckt->CKTlastNode) {
+         fprintf(stderr, "Internal Error: incomplete CKTunsetup(), this will cause serious problems, please report this issue !\n");

@@ -50,7 +50,8 @@ Hardware: **Ada** = Xeon w5-3535X + 1× RTX 6000 Ada 48 GB; **Blackwell (BW)** =
 ```bash
 # Auto-detects CUDSS_ROOT from python3 site-packages (or pass CUDSS_ROOT=/path/to/cudss).
 # Builds BOTH ./install/bin/ngspice AND ./install/lib/libngspice.so by default.
-# Optional: CUDA_ARCH=89|80,89,90; HOST_ARCH_FLAGS="-march=x86-64-v3" for portable clusters;
+# Optional: NGSPICE_VER=pre-master-48 (needs autoconf >= 2.70, automake, libtool);
+#           CUDA_ARCH=89|80,89,90; HOST_ARCH_FLAGS="-march=x86-64-v3" for portable clusters;
 #           USE_CUDA=0 for stock CPU KLU; BUILD_CLI=0 BUILD_SHARED=1 for libngspice.so only.
 CUDA_HOME=/usr/local/cuda ./scripts/build_ngspice_cuda.sh
 ```
@@ -355,7 +356,9 @@ ngspice-cuda/
 │   ├── cudss_t1_kernels.cu       # CUDA kernels: linear-RC, GPU cap RHS/trunc, Chord/Woodbury/GMRES, NIconv, affine UBatch
 │   └── b4v5_simd8.cpp            # Tier L1-B2: 8-wide pure AVX-512F+FMA BSIM4v5 (runtime CPUID guarded)
 ├── patches/
-│   └── ngspice-47-cuda-cudss.patch  # Unified patch against upstream ngspice-47 (61 modified/added files, incl. cudss_rcr.h)
+│   ├── ngspice-47-cuda-cudss.patch             # Default stable unified patch against upstream ngspice-47 (64 files)
+│   ├── ngspice-pre-master-48-cuda-cudss.patch  # Optional patch against upstream pre-master-48 (62 files, pinned SHA)
+│   └── upstream_prs/                           # 5 standalone pure-C git format-patch PRs (zero CUDA) for upstream pre-master-48
 ├── python/
 │   └── pyngspice_cuda.py         # Zero-dependency in-process Python API for libngspice.so (direct NumPy readback)
 ├── scripts/

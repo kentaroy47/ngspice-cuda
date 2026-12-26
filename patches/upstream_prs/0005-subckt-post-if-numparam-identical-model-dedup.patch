@@ -1,0 +1,436 @@
+From 8cdaa2f75bb2a3fad81557cb362d460eebc44187 Mon Sep 17 00:00:00 2001
+From: Kentaro Yoshioka <kentaroy47@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:02:44 +0900
+Subject: [PATCH 5/5] subckt: deduplicate byte-identical post-numparam subckt
+ .model groups
+
+After subcircuit expansion, numparam evaluation, and dotifeval(), many
+multi-bin PDK wrappers leave hundreds or thousands of subckt-scoped
+(colon-qualified) .model groups whose evaluated parameter bodies are
+byte-for-byte identical.
+
+Group colon-qualified .model cards by base name (handling both unbinned
+models and '.<digits>' bin families), hash and compare the full ordered
+set of (bin_suffix, parameter_body) cards for exact byte equality,
+comment out duplicate .model cards, and rewrite matching device model
+tokens to the canonical name.
+
+Safety guards:
+- Runs strictly after numparam and dotifeval(), so Monte Carlo mismatch
+  (AGAUSS/UNIF) produces distinct numeric strings and is never merged.
+- Automatically skipped if 'altermod' appears in the deck or controls,
+  or if any unevaluated .if remains.
+- Opt-out via 'set no_dedup_models' (or NGSPICE_DEDUP_MODELS=0) for
+  interactive or shared-library sessions issuing post-load altermod.
+---
+ src/frontend/inp.c    |   3 +
+ src/frontend/subckt.c | 365 ++++++++++++++++++++++++++++++++++++++++++
+ src/frontend/subckt.h |   2 +
+ 3 files changed, 370 insertions(+)
+
+diff --git a/src/frontend/inp.c b/src/frontend/inp.c
+index 06b77ee..03a8e69 100644
+--- a/src/frontend/inp.c
++++ b/src/frontend/inp.c
+@@ -1122,6 +1122,9 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
+             /* handle .if ... .elseif ... .else ... .endif statements. */
+             dotifeval(deck);
+ 
++            /* Deduplicate byte-identical post-numparam/post-.if subckt .model groups */
++            subckt_dedup_identical_models(deck->nextcard, controls);
++
+             /* get csparams and create vectors, available
+                in plot 'const' of a .control section */
+             for (dd = deck; dd; dd = dd->nextcard) {
+diff --git a/src/frontend/subckt.c b/src/frontend/subckt.c
+index 600fa14..9c14abb 100644
+--- a/src/frontend/subckt.c
++++ b/src/frontend/subckt.c
+@@ -1110,6 +1110,371 @@ bxx_buffer(struct bxx_buffer *t)
+     return t->buffer;
+ }
+ 
++static void
++subckt_free_str(void *p)
++{
++    txfree(p);
++}
++
++/* Return base name length if mname ends with a numeric bin suffix ".<digits>", else 0 */
++static size_t
++subckt_bin_base_len(const char *mname, size_t mlen)
++{
++    const char *dot = NULL;
++    for (size_t i = mlen; i > 0; i--) {
++        if (mname[i - 1] == '.') {
++            dot = mname + (i - 1);
++            break;
++        }
++        if (!isdigit_c(mname[i - 1]))
++            return 0;
++    }
++    if (!dot || dot == mname || dot + 1 >= mname + mlen)
++        return 0;
++    if (!memchr(mname, ':', (size_t) (dot - mname)))
++        return 0;
++    return (size_t) (dot - mname);
++}
++
++/*
++ * Post-nupa_eval identical subckt-scoped .model deduplication:
++ * After numparam evaluates all expressions (so MC_MM_SWITCH=1 AGAUSS models
++ * produce distinct numeric strings and are never merged), group subckt-scoped
++ * (colon-qualified) .model cards by their base name (stripping trailing
++ * ".<digits>" bin suffix if present) and merge any groups whose full ordered
++ * set of (bin_suffix, parameter_body) cards is byte-for-byte identical.
++ * Handles both single-model/single-bin MOSFETs and multi-bin subckt wrappers.
++ * Auto-disabled if altermod appears in the deck or controls, if `set no_dedup_models`
++ * is active, or if NGSPICE_DEDUP_MODELS=0.
++ */
++static bool
++subckt_contains_ci(const char *haystack, const char *needle)
++{
++    size_t nlen = strlen(needle);
++    if (!haystack || nlen == 0)
++        return FALSE;
++    for (const char *p = haystack; *p; p++) {
++        if (tolower_c(*p) == tolower_c(needle[0])) {
++            size_t i = 1;
++            while (i < nlen && p[i] && tolower_c(p[i]) == tolower_c(needle[i]))
++                i++;
++            if (i == nlen)
++                return TRUE;
++        }
++    }
++    return FALSE;
++}
++
++struct subckt_mgroup {
++    char *base_name;          /* e.g. "x1:sky130_...__model" (without .bin) or full unbinned name */
++    bool is_binned;
++    int count;
++    int cap;
++    struct card **cards;      /* ordered .model cards belonging to this group */
++    char **suffixes;          /* ".0", ".1", ... or "" */
++    char **bodies;            /* pointer into card->line after model name */
++    uint64_t hash;            /* 64-bit FNV-1a fingerprint of all (suffix, body) pairs */
++    struct subckt_mgroup *bucket_next; /* chain for exact hash-collision resolution */
++};
++
++static uint64_t
++subckt_fnv1a_str(uint64_t h, const char *s)
++{
++    const unsigned char *p = (const unsigned char *) s;
++    while (*p) {
++        h ^= (uint64_t) (*p++);
++        h *= 1099511628211ULL;
++    }
++    h ^= 0xffULL;
++    h *= 1099511628211ULL;
++    return h;
++}
++
++static bool
++subckt_mgroups_equal(const struct subckt_mgroup *a, const struct subckt_mgroup *b)
++{
++    if (a->is_binned != b->is_binned || a->count != b->count || a->hash != b->hash)
++        return FALSE;
++    for (int i = 0; i < a->count; i++) {
++        if (strcmp(a->suffixes[i], b->suffixes[i]) != 0)
++            return FALSE;
++        if (strcmp(a->bodies[i], b->bodies[i]) != 0)
++            return FALSE;
++    }
++    return TRUE;
++}
++
++void
++subckt_dedup_identical_models(struct card *deck, struct wordlist *controls)
++{
++    if (!deck)
++        return;
++    if (cp_getvar("no_dedup_models", CP_BOOL, NULL, 0))
++        return;
++    {
++        const char *env = getenv("NGSPICE_DEDUP_MODELS");
++        if (env && env[0] != '\0' && atoi(env) == 0)
++            return;
++    }
++    for (struct wordlist *wl = controls; wl; wl = wl->wl_next) {
++        if (wl->wl_word && subckt_contains_ci(wl->wl_word, "altermod"))
++            return;
++    }
++
++    int n_sub_models = 0;
++    for (struct card *c = deck; c; c = c->nextcard) {
++        if (!c->line)
++            continue;
++        if (subckt_contains_ci(c->line, "altermod"))
++            return;
++        /* Belt-and-suspenders: never dedup if unevaluated .if/.elseif/.else remains */
++        if (ciprefix(".if", c->line) &&
++            (c->line[3] == '\0' || isspace_c(c->line[3]) || c->line[3] == '('))
++            return;
++        if (ciprefix(".model", c->line)) {
++            char *p = skip_ws(skip_non_ws(c->line));
++            char *pe = skip_non_ws(p);
++            if (memchr(p, ':', (size_t) (pe - p)))
++                n_sub_models++;
++        }
++    }
++    if (n_sub_models <= 32)
++        return;
++
++    NGHASHPTR group_by_base = nghash_init(n_sub_models / 2 + 64);
++    NGHASHPTR alias_map = nghash_init(n_sub_models + 64);
++    if (!group_by_base || !alias_map) {
++        if (group_by_base) nghash_free(group_by_base, NULL, NULL);
++        if (alias_map) nghash_free(alias_map, NULL, NULL);
++        return;
++    }
++
++    int groups_cap = 256, n_groups = 0;
++    struct subckt_mgroup **groups = TMALLOC(struct subckt_mgroup *, (size_t) groups_cap);
++
++    /* Pass 1: collect all colon-qualified .model cards into base-name groups */
++    for (struct card *c = deck; c; c = c->nextcard) {
++        if (!ciprefix(".model", c->line))
++            continue;
++        char *mstart = skip_ws(skip_non_ws(c->line));
++        char *mend = skip_non_ws(mstart);
++        size_t mlen = (size_t) (mend - mstart);
++        if (mlen == 0 || !memchr(mstart, ':', mlen))
++            continue;
++        char *body = skip_ws(mend);
++        if (!*body)
++            continue;
++
++        size_t blen = subckt_bin_base_len(mstart, mlen);
++        bool is_binned = (blen > 0);
++        char *bname = is_binned ? copy_substring(mstart, mstart + blen)
++                                : copy_substring(mstart, mend);
++        char *suf = is_binned ? copy_substring(mstart + blen, mend)
++                              : copy("");
++
++        struct subckt_mgroup *g = (struct subckt_mgroup *) nghash_find(group_by_base, bname);
++        if (!g) {
++            g = TMALLOC(struct subckt_mgroup, 1);
++            g->base_name = bname;
++            g->is_binned = is_binned;
++            g->count = 0;
++            g->cap = is_binned ? 4 : 1;
++            g->cards = TMALLOC(struct card *, (size_t) g->cap);
++            g->suffixes = TMALLOC(char *, (size_t) g->cap);
++            g->bodies = TMALLOC(char *, (size_t) g->cap);
++            g->hash = 14695981039346656037ULL ^ (uint64_t) (is_binned ? 1 : 0);
++            g->bucket_next = NULL;
++            nghash_insert(group_by_base, bname, g);
++            if (n_groups >= groups_cap) {
++                groups_cap *= 2;
++                groups = TREALLOC(struct subckt_mgroup *, groups, (size_t) groups_cap);
++            }
++            groups[n_groups++] = g;
++        } else {
++            tfree(bname);
++            /* If a base name mixes binned and unbinned cards, mark non-mergeable by forcing unique hash */
++            if (g->is_binned != is_binned)
++                g->is_binned = FALSE;
++        }
++        if (g->count >= g->cap) {
++            g->cap *= 2;
++            g->cards = TREALLOC(struct card *, g->cards, (size_t) g->cap);
++            g->suffixes = TREALLOC(char *, g->suffixes, (size_t) g->cap);
++            g->bodies = TREALLOC(char *, g->bodies, (size_t) g->cap);
++        }
++        g->cards[g->count] = c;
++        g->suffixes[g->count] = suf;
++        g->bodies[g->count] = body;
++        g->hash = subckt_fnv1a_str(g->hash, suf);
++        g->hash = subckt_fnv1a_str(g->hash, body);
++        g->count++;
++    }
++
++    /* Pass 2: deduplicate groups with identical (is_binned, count, suffixes[], bodies[]) */
++    size_t hcap = 1024;
++    while (hcap < (size_t) n_groups * 2) hcap <<= 1;
++    struct subckt_mgroup **htab = TMALLOC(struct subckt_mgroup *, hcap);
++    memset(htab, 0, hcap * sizeof(struct subckt_mgroup *));
++
++    int n_merged_cards = 0;
++    char **owned_strs = TMALLOC(char *, (size_t) (n_sub_models + 16));
++    int n_owned = 0;
++
++    for (int gi = 0; gi < n_groups; gi++) {
++        struct subckt_mgroup *g = groups[gi];
++        /* Skip pathological unbinned groups with >1 card under the same name */
++        if (!g->is_binned && g->count != 1)
++            continue;
++        size_t bkt = (size_t) (g->hash & (uint64_t) (hcap - 1));
++        struct subckt_mgroup *canon = NULL;
++        for (struct subckt_mgroup *p = htab[bkt]; p; p = p->bucket_next) {
++            if (subckt_mgroups_equal(p, g)) {
++                canon = p;
++                break;
++            }
++        }
++        if (!canon) {
++            g->bucket_next = htab[bkt];
++            htab[bkt] = g;
++        } else if (strcmp(canon->base_name, g->base_name) != 0) {
++            if (!nghash_find(alias_map, g->base_name))
++                nghash_insert(alias_map, g->base_name, canon->base_name);
++            for (int k = 0; k < g->count; k++) {
++                if (g->is_binned) {
++                    char *full_old = tprintf("%s%s", g->base_name, g->suffixes[k]);
++                    char *full_new = tprintf("%s%s", canon->base_name, canon->suffixes[k]);
++                    if (!nghash_find(alias_map, full_old)) {
++                        nghash_insert(alias_map, full_old, full_new);
++                        owned_strs[n_owned++] = full_new;
++                    } else {
++                        tfree(full_new);
++                    }
++                    tfree(full_old);
++                }
++                g->cards[k]->line[0] = '*';
++                n_merged_cards++;
++            }
++        }
++    }
++
++    /* Pass 3: rewrite device model references to canonical names */
++    if (n_merged_cards > 0) {
++        struct bxx_buffer buf;
++        bxx_init(&buf);
++        int in_control = 0;
++        for (struct card *c = deck; c; c = c->nextcard) {
++            char *line = c->line;
++            if (!line)
++                continue;
++            char *ls = skip_ws(line);
++            if (!*ls || *ls == '*')
++                continue;
++            if (ciprefix(".control", ls)) {
++                in_control++;
++                continue;
++            }
++            if (ciprefix(".endc", ls)) {
++                if (in_control > 0) in_control--;
++                continue;
++            }
++            if (in_control > 0 || *ls == '.')
++                continue;
++            if (!strchr(ls, ':'))
++                continue;
++            char c0 = (char) tolower_c(*ls);
++            /* Skip devices that never reference a .model card */
++            if (strchr("vibefghktx", c0))
++                continue;
++            /* Exact minimum 0-based token index for model name (matches devmodtranslate) */
++            int min_tok;
++            if (c0 == 'o' || c0 == 's' || c0 == 'y' || c0 == 'p')
++                min_tok = 5;
++            else if (c0 == 'm' || c0 == 'q' || c0 == 'j' || c0 == 'z' || c0 == 'u' || c0 == 'w')
++                min_tok = 4;
++            else if (c0 == 'n' || c0 == 'a')
++                min_tok = 2;
++            else
++                min_tok = 3; /* d, r, c, l */
++
++            /* First scan: find the LAST matching non-param token >= min_tok (the model token) */
++            int target_tok = -1;
++            int total_toks = 0;
++            char *target_canon = NULL;
++            {
++                char *p = line;
++                int tok_idx = 0;
++                while (*p) {
++                    while (*p && isspace_c(*p)) p++;
++                    if (!*p) break;
++                    char *tstart = p;
++                    while (*p && !isspace_c(*p)) p++;
++                    size_t tlen = (size_t) (p - tstart);
++                    if (tok_idx >= min_tok && tlen > 0 &&
++                        memchr(tstart, ':', tlen) && !memchr(tstart, '=', tlen)) {
++                        char stack_tok[256];
++                        char *probe = (tlen < sizeof(stack_tok)) ? stack_tok : TMALLOC(char, tlen + 1);
++                        memcpy(probe, tstart, tlen);
++                        probe[tlen] = '\0';
++                        char *canon_nm = (char *) nghash_find(alias_map, probe);
++                        if (probe != stack_tok) tfree(probe);
++                        if (canon_nm) {
++                            target_tok = tok_idx;
++                            target_canon = canon_nm;
++                        }
++                    }
++                    tok_idx++;
++                }
++                total_toks = tok_idx;
++            }
++            /* For XSPICE 'a' devices, the model name is strictly the final token */
++            if (c0 == 'a' && target_tok != total_toks - 1)
++                continue;
++            if (target_tok < 0 || !target_canon)
++                continue;
++
++            /* Rewrite only the exact target_tok */
++            int tok_idx = 0;
++            char *p = line;
++            bxx_rewind(&buf);
++            while (*p) {
++                char *ws_start = p;
++                while (*p && isspace_c(*p)) p++;
++                if (p > ws_start)
++                    bxx_put_substring(&buf, ws_start, p);
++                if (!*p) break;
++                char *tstart = p;
++                while (*p && !isspace_c(*p)) p++;
++                if (tok_idx == target_tok)
++                    bxx_printf(&buf, "%s", target_canon);
++                else
++                    bxx_put_substring(&buf, tstart, p);
++                tok_idx++;
++            }
++            tfree(c->line);
++            c->line = copy(bxx_buffer(&buf));
++        }
++        bxx_free(&buf);
++    }
++
++    tfree(htab);
++    nghash_free(alias_map, NULL, NULL);
++    nghash_free(group_by_base, NULL, NULL);
++    for (int i = 0; i < n_owned; i++)
++        subckt_free_str(owned_strs[i]);
++    tfree(owned_strs);
++    for (int gi = 0; gi < n_groups; gi++) {
++        struct subckt_mgroup *g = groups[gi];
++        for (int k = 0; k < g->count; k++)
++            tfree(g->suffixes[k]);
++        tfree(g->base_name);
++        tfree(g->cards);
++        tfree(g->suffixes);
++        tfree(g->bodies);
++        tfree(g);
++    }
++    tfree(groups);
++}
++
+ 
+ /*------------------------------------------------------------------------------------------*
+  * Translate all of the device names and node names in the .subckt deck. They are
+diff --git a/src/frontend/subckt.h b/src/frontend/subckt.h
+index 3d93bf3..22bb66a 100644
+--- a/src/frontend/subckt.h
++++ b/src/frontend/subckt.h
+@@ -6,9 +6,11 @@
+ #ifndef ngspice_SUBCKT_H
+ #define ngspice_SUBCKT_H
+ 
++struct wordlist;
+ struct card *inp_subcktexpand(struct card *deck);
+ struct card *inp_deckcopy(struct card *deck);
+ struct card *inp_deckcopy_oc(struct card *deck);
+ struct card *inp_deckcopy_ln(struct card *deck);
++void subckt_dedup_identical_models(struct card *deck, struct wordlist *controls);
+ 
+ #endif

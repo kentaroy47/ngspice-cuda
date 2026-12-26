@@ -1,0 +1,577 @@
+From 0edde4449e3e57047333516d576fc08ba0f8b337 Mon Sep 17 00:00:00 2001
+From: Kentaro Yoshioka <kentaroy47@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:00:12 +0900
+Subject: [PATCH 3/5] osdi: flat OpenMP parallel load/trunc & MODEINITPRED
+ state seed
+
+Replace per-instance '#pragma omp task' spawning over linked lists in
+OSDIload() and single-threaded traversal in OSDItrunc() with
+generation-keyed flat instance arrays under MSVC OpenMP 2.0-compatible
+'#pragma omp parallel for' / '#pragma omp critical' loops (mirroring
+BSIM4trunc in b4trunc.c).
+
+Also:
+- Seed each OSDI instance's state slice from CKTstate1 into CKTstate0 on
+  MODEINITPRED | MODEINITTRAN, fixing a latent state-rotation issue
+  where DCtran() rotates CKTstates[] ring pointers without copying while
+  OSDI passes prev_state = CKTstates[0] to OpenVAF $limit().
+- Invalidate caches via a circuit generation counter bumped in CKTsetup,
+  CKTunsetup, CKTdltMod, CKTdestroy, and spiceif parameter/model edits,
+  and free cached flat arrays in OSDIunsetup() and OSDIdestroy()
+  (TMALLOC/tfree) for zero Valgrind leaks and zero UAF hazards.
+- Keep USE_OMP and !USE_OMP builds warning-free with identical
+  CKTtroubleElt first-limiting-instance semantics.
+---
+ src/frontend/spiceif.c           |   2 +
+ src/include/ngspice/cktdefs.h    |   2 +
+ src/osdi/osdiext.h               |   6 +
+ src/osdi/osdiinit.c              |   1 +
+ src/osdi/osdiload.c              | 207 +++++++++++++++++++++++++------
+ src/osdi/osdisetup.c             |  12 ++
+ src/osdi/osditrunc.c             | 115 +++++++++++++++++
+ src/spicelib/analysis/cktdest.c  |   2 +
+ src/spicelib/analysis/cktdltm.c  |   1 +
+ src/spicelib/analysis/cktsetup.c |  17 +++
+ 10 files changed, 326 insertions(+), 39 deletions(-)
+
+diff --git a/src/frontend/spiceif.c b/src/frontend/spiceif.c
+index 43d4b97..66f888a 100644
+--- a/src/frontend/spiceif.c
++++ b/src/frontend/spiceif.c
+@@ -922,6 +922,7 @@ if_setparam_model(CKTcircuit *ckt, char **name, char *val)
+             dev->GENmodPtr       = newMod;
+             dev->GENnextInstance = newMod->GENinstances;
+             newMod->GENinstances = dev;
++            ngspice_ckt_bump_cache_gen();
+             break;
+         }
+         prevDev = iter;
+@@ -982,6 +983,7 @@ if_setparam(CKTcircuit *ckt, char **name, char *param, struct dvec *val, int do_
+         dev = NULL;
+     }
+     doset(ckt, typecode, dev, mod, opt, val);
++    ngspice_ckt_bump_cache_gen();
+ 
+     /* Call to CKTtemp(ckt) will be invoked here only by 'altermod' commands,
+        to set internal model parameters pParam of each instance for immediate use,
+diff --git a/src/include/ngspice/cktdefs.h b/src/include/ngspice/cktdefs.h
+index 46e81d0..196398b 100644
+--- a/src/include/ngspice/cktdefs.h
++++ b/src/include/ngspice/cktdefs.h
+@@ -546,6 +546,8 @@ extern int NIreinit(CKTcircuit *);
+ extern int NIsenReinit(CKTcircuit *);
+ extern int NIdIter (CKTcircuit *);
+ extern void NInzIter(CKTcircuit *, int, int);
++extern unsigned long long ngspice_ckt_cache_gen(void);
++extern void ngspice_ckt_bump_cache_gen(void);
+ #ifdef RFSPICE
+ extern int NIspPreload(CKTcircuit*);
+ extern int NIspSolve(CKTcircuit*);
+diff --git a/src/osdi/osdiext.h b/src/osdi/osdiext.h
+index 501f23f..0345718 100644
+--- a/src/osdi/osdiext.h
++++ b/src/osdi/osdiext.h
+@@ -30,6 +30,12 @@ extern int OSDItrunc(GENmodel *, CKTcircuit *, double *);
+ extern int OSDIaccept(CKTcircuit *, GENmodel *);
+ extern int OSDIpzLoad(GENmodel *, CKTcircuit *, SPcomplex *);
+ extern int OSDInoise(int, int, GENmodel *, CKTcircuit *, Ndata *, double *);
++extern void OSDIdestroy(void);
++
++#ifdef USE_OMP
++extern void osdi_clear_load_cache(const CKTcircuit *ckt);
++extern void osdi_clear_trunc_cache(const CKTcircuit *ckt);
++#endif
+ 
+ #ifdef KLU
+ extern int OSDIbindCSC(GENmodel *inModel, CKTcircuit *ckt);
+diff --git a/src/osdi/osdiinit.c b/src/osdi/osdiinit.c
+index 6a28b87..2f9b8e1 100644
+--- a/src/osdi/osdiinit.c
++++ b/src/osdi/osdiinit.c
+@@ -199,6 +199,7 @@ extern SPICEdev *osdi_create_spicedev(const OsdiRegistryEntry *entry) {
+   OSDIinfo->DEVtrunc = OSDItrunc;
+   OSDIinfo->DEVaccept = OSDIaccept;
+   OSDIinfo->DEVnoise = OSDInoise;
++  OSDIinfo->DEVdestroy = OSDIdestroy;
+ 
+   #ifdef KLU
+   OSDIinfo->DEVbindCSC = OSDIbindCSC;
+diff --git a/src/osdi/osdiload.c b/src/osdi/osdiload.c
+index a036e6d..a43cb73 100644
+--- a/src/osdi/osdiload.c
++++ b/src/osdi/osdiload.c
+@@ -249,6 +249,92 @@ static void absdelay_stamp_tran(CKTcircuit *ckt, GENinstance *gen_inst,
+   }
+ }
+ 
++#ifdef USE_OMP
++#include <omp.h>
++
++typedef struct {
++  GENinstance *gen_inst;
++  void *model;
++  void *inst;
++  OsdiExtraInstData *extra;
++} OsdiFlatEntry;
++
++#define OSDI_FLAT_SLOTS 64
++typedef struct {
++  GENmodel *key_model;
++  CKTcircuit *key_ckt;
++  unsigned long long key_gen;
++  int n_inst;
++  OsdiFlatEntry *entries;
++} OsdiFlatCache;
++
++static OsdiFlatCache g_osdi_load_cache[OSDI_FLAT_SLOTS];
++static unsigned int g_osdi_load_evict_rr = 0;
++
++void osdi_clear_load_cache(const CKTcircuit *ckt) {
++  for (int i = 0; i < OSDI_FLAT_SLOTS; i++) {
++    if (ckt == NULL || g_osdi_load_cache[i].key_ckt == ckt) {
++      tfree(g_osdi_load_cache[i].entries);
++      g_osdi_load_cache[i].key_model = NULL;
++      g_osdi_load_cache[i].key_ckt = NULL;
++      g_osdi_load_cache[i].key_gen = 0;
++      g_osdi_load_cache[i].n_inst = 0;
++    }
++  }
++}
++
++static const OsdiFlatEntry *osdi_get_flat_entries(
++    GENmodel *inModel, CKTcircuit *ckt, OsdiRegistryEntry *entry, int *out_n) {
++  unsigned long long cur_gen = ngspice_ckt_cache_gen();
++  int slot = -1;
++  for (int i = 0; i < OSDI_FLAT_SLOTS; i++) {
++    if (g_osdi_load_cache[i].key_model == inModel &&
++        g_osdi_load_cache[i].key_ckt == ckt) {
++      if (g_osdi_load_cache[i].key_gen == cur_gen) {
++        *out_n = g_osdi_load_cache[i].n_inst;
++        return g_osdi_load_cache[i].entries;
++      }
++      slot = i;
++      break;
++    }
++    if (slot < 0 && g_osdi_load_cache[i].key_model == NULL)
++      slot = i;
++  }
++  if (slot < 0)
++    slot = (int) (g_osdi_load_evict_rr++ % OSDI_FLAT_SLOTS);
++  int cnt = 0;
++  for (GENmodel *gm = inModel; gm; gm = gm->GENnextModel) {
++    for (GENinstance *gi = gm->GENinstances; gi; gi = gi->GENnextInstance)
++      cnt++;
++  }
++  OsdiFlatEntry *arr = NULL;
++  if (cnt > 0) {
++    arr = TMALLOC(OsdiFlatEntry, (size_t) cnt);
++    if (arr) {
++      int k = 0;
++      for (GENmodel *gm = inModel; gm; gm = gm->GENnextModel) {
++        void *model = osdi_model_data(gm);
++        for (GENinstance *gi = gm->GENinstances; gi; gi = gi->GENnextInstance) {
++          arr[k].gen_inst = gi;
++          arr[k].model = model;
++          arr[k].inst = osdi_instance_data(entry, gi);
++          arr[k].extra = osdi_extra_instance_data(entry, gi);
++          k++;
++        }
++      }
++    }
++  }
++  tfree(g_osdi_load_cache[slot].entries);
++  g_osdi_load_cache[slot].key_model = inModel;
++  g_osdi_load_cache[slot].key_ckt = ckt;
++  g_osdi_load_cache[slot].key_gen = cur_gen;
++  g_osdi_load_cache[slot].n_inst = arr ? cnt : 0;
++  g_osdi_load_cache[slot].entries = arr;
++  *out_n = g_osdi_load_cache[slot].n_inst;
++  return arr;
++}
++#endif
++
+ #define NUM_SIM_PARAMS 10
+ char *sim_params[NUM_SIM_PARAMS + 1] = {
+     "iniLim", "gmin", "gdev", "tnom", 
+@@ -410,60 +496,99 @@ extern int OSDIload(GENmodel *inModel, CKTcircuit *ckt) {
+   OsdiRegistryEntry *entry = osdi_reg_entry_model(inModel);
+   const OsdiDescriptor *descr = entry->descriptor;
+   uint32_t eval_flags = 0;
++  /* DCtran() rotates CKTstates[] ring pointers without copying CKTstate1 into
++   * CKTstate0 (dctran.c), whereas OSDI passes prev_state = CKTstates[0].
++   * Seed each instance's state slice from CKTstate1 on MODEINITPRED/MODEINITTRAN
++   * (matching BSIM4load) so OpenVAF $limit reads the last accepted timepoint. */
++  bool is_pred_seed = ((ckt->CKTmode & (MODEINITPRED | MODEINITTRAN)) != 0) &&
++                      (descr->num_states > 0) &&
++                      (ckt->CKTstate0 != NULL) && (ckt->CKTstate1 != NULL);
++  size_t n_seed_bytes = (size_t) descr->num_states * sizeof(double);
+ 
+ #ifdef USE_OMP
+   int ret = OK;
+-
+-  /* use openmp 3.0 tasks to parallelize linked list transveral */
+-#pragma omp parallel
+-#pragma omp single
+-  {
+-    for (gen_model = inModel; gen_model; gen_model = gen_model->GENnextModel) {
+-      void *model = osdi_model_data(gen_model);
+-
+-      for (gen_inst = gen_model->GENinstances; gen_inst;
+-           gen_inst = gen_inst->GENnextInstance) {
+-
+-        void *inst = osdi_instance_data(entry, gen_inst);
+-
+-        OsdiExtraInstData *extra_inst_data =
+-            osdi_extra_instance_data(entry, gen_inst);
+-
+-#pragma omp task firstprivate(gen_inst, inst, extra_inst_data, model)
+-        eval(descr, gen_inst, inst, extra_inst_data, model, &sim_info);
++  int n_flat = 0;
++  const OsdiFlatEntry *flat = osdi_get_flat_entries(inModel, ckt, entry, &n_flat);
++
++  if (flat && n_flat > 0) {
++    const int threads = omp_get_max_threads();
++    if (threads > 1 && n_flat >= 32) {
++      int idx;
++#pragma omp parallel for schedule(static)
++      for (idx = 0; idx < n_flat; idx++) {
++        const OsdiFlatEntry *e = &flat[idx];
++        if (is_pred_seed) {
++          int s0 = e->gen_inst->GENstate;
++          memcpy(ckt->CKTstate0 + s0, ckt->CKTstate1 + s0, n_seed_bytes);
++        }
++        eval(descr, e->gen_inst, e->inst, e->extra, e->model, &sim_info);
++      }
++    } else {
++      for (int idx = 0; idx < n_flat; idx++) {
++        const OsdiFlatEntry *e = &flat[idx];
++        if (is_pred_seed) {
++          int s0 = e->gen_inst->GENstate;
++          memcpy(ckt->CKTstate0 + s0, ckt->CKTstate1 + s0, n_seed_bytes);
++        }
++        eval(descr, e->gen_inst, e->inst, e->extra, e->model, &sim_info);
+       }
+     }
+-  }
+-
+-  /* init small signal analysis does not require loading values into
+-   * matrix/rhs*/
+-  if (is_init_smsig) {
+-    return ret;
+-  }
+ 
+-  for (gen_model = inModel; gen_model; gen_model = gen_model->GENnextModel) {
+-    void *model = osdi_model_data(gen_model);
++    if (is_init_smsig) {
++      return ret;
++    }
+ 
+-    for (gen_inst = gen_model->GENinstances; gen_inst;
+-         gen_inst = gen_inst->GENnextInstance) {
+-      void *inst = osdi_instance_data(entry, gen_inst);
+-      OsdiExtraInstData *extra_inst_data =
+-          osdi_extra_instance_data(entry, gen_inst);
+-      load(ckt, gen_inst, model, inst, extra_inst_data, is_tran, is_init_tran,
++    for (int idx = 0; idx < n_flat; idx++) {
++      const OsdiFlatEntry *e = &flat[idx];
++      load(ckt, e->gen_inst, e->model, e->inst, e->extra, is_tran, is_init_tran,
+            descr);
+       if (is_tran) {
+         if (entry->experimental)
+-          absdelay_stamp_tran(ckt, gen_inst, inst, extra_inst_data, entry,
+-                            descr, is_init_tran);
++          absdelay_stamp_tran(ckt, e->gen_inst, e->inst, e->extra, entry,
++                              descr, is_init_tran);
+       } else if (entry->experimental && descr->absdelay_count > 0) {
+-        absdelay_stamp_dc(inst, extra_inst_data, entry, descr);
++        absdelay_stamp_dc(e->inst, e->extra, entry, descr);
+       }
+       if (!trouble_inst &&
+-          (extra_inst_data->eval_flags & EVAL_RET_FLAG_LIM)) {
+-        trouble_inst = gen_inst;
++          (e->extra->eval_flags & EVAL_RET_FLAG_LIM)) {
++        trouble_inst = e->gen_inst;
+       }
+-      eval_flags |= extra_inst_data->eval_flags;
++      eval_flags |= e->extra->eval_flags;
+     }
++  } else {
++    /* Fallback if allocation failed or 0 instances */
++    for (gen_model = inModel; gen_model; gen_model = gen_model->GENnextModel) {
++      void *model = osdi_model_data(gen_model);
++      for (gen_inst = gen_model->GENinstances; gen_inst;
++           gen_inst = gen_inst->GENnextInstance) {
++        void *inst = osdi_instance_data(entry, gen_inst);
++        OsdiExtraInstData *extra_inst_data =
++            osdi_extra_instance_data(entry, gen_inst);
++        if (is_pred_seed) {
++          int s0 = gen_inst->GENstate;
++          memcpy(ckt->CKTstate0 + s0, ckt->CKTstate1 + s0, n_seed_bytes);
++        }
++        eval(descr, gen_inst, inst, extra_inst_data, model, &sim_info);
++        if (!is_init_smsig) {
++          load(ckt, gen_inst, model, inst, extra_inst_data, is_tran, is_init_tran,
++               descr);
++          if (is_tran) {
++            if (entry->experimental)
++              absdelay_stamp_tran(ckt, gen_inst, inst, extra_inst_data, entry,
++                                  descr, is_init_tran);
++          } else if (entry->experimental && descr->absdelay_count > 0) {
++            absdelay_stamp_dc(inst, extra_inst_data, entry, descr);
++          }
++          if (!trouble_inst &&
++              (extra_inst_data->eval_flags & EVAL_RET_FLAG_LIM)) {
++            trouble_inst = gen_inst;
++          }
++          eval_flags |= extra_inst_data->eval_flags;
++        }
++      }
++    }
++    if (is_init_smsig)
++      return ret;
+   }
+ #else
+   for (gen_model = inModel; gen_model; gen_model = gen_model->GENnextModel) {
+@@ -475,6 +600,10 @@ extern int OSDIload(GENmodel *inModel, CKTcircuit *ckt) {
+ 
+       OsdiExtraInstData *extra_inst_data =
+           osdi_extra_instance_data(entry, gen_inst);
++      if (is_pred_seed) {
++        int s0 = gen_inst->GENstate;
++        memcpy(ckt->CKTstate0 + s0, ckt->CKTstate1 + s0, n_seed_bytes);
++      }
+       eval(descr, gen_inst, inst, extra_inst_data, model, &sim_info);
+ 
+       /* init small signal analysis does not require loading values into
+diff --git a/src/osdi/osdisetup.c b/src/osdi/osdisetup.c
+index dbff4a2..0158df3 100644
+--- a/src/osdi/osdisetup.c
++++ b/src/osdi/osdisetup.c
+@@ -464,6 +464,11 @@ extern int OSDIunsetup(GENmodel *inModel, CKTcircuit *ckt) {
+   GENinstance *gen_inst;
+   int num;
+ 
++#ifdef USE_OMP
++  osdi_clear_load_cache(ckt);
++  osdi_clear_trunc_cache(ckt);
++#endif
++
+   OsdiRegistryEntry *entry = osdi_reg_entry_model(inModel);
+   const OsdiDescriptor *descr = entry->descriptor;
+ 
+@@ -504,6 +509,13 @@ extern int OSDIunsetup(GENmodel *inModel, CKTcircuit *ckt) {
+   }
+   return (OK);
+ }
++
++extern void OSDIdestroy(void) {
++#ifdef USE_OMP
++  osdi_clear_load_cache(NULL);
++  osdi_clear_trunc_cache(NULL);
++#endif
++}
+ #ifdef KLU
+ #include "ngspice/klu-binding.h"
+ static int init_matrix_klu(SMPmatrix *matrix, const OsdiDescriptor *descr,
+diff --git a/src/osdi/osditrunc.c b/src/osdi/osditrunc.c
+index 9cbb32c..5b0bcdf 100644
+--- a/src/osdi/osditrunc.c
++++ b/src/osdi/osditrunc.c
+@@ -10,8 +10,82 @@
+  */
+ 
+ #include "ngspice/cktdefs.h"
++#include "ngspice/memory.h"
+ #include "osdidefs.h"
+ 
++#ifdef USE_OMP
++#include <omp.h>
++
++#define OSDI_TRUNC_SLOTS 64
++typedef struct {
++  GENmodel *key_model;
++  CKTcircuit *key_ckt;
++  unsigned long long key_gen;
++  int n_inst;
++  GENinstance **insts;
++} OsdiTruncCache;
++
++static OsdiTruncCache g_osdi_trunc_cache[OSDI_TRUNC_SLOTS];
++static unsigned int g_osdi_trunc_evict_rr = 0;
++
++void osdi_clear_trunc_cache(const CKTcircuit *ckt) {
++  for (int i = 0; i < OSDI_TRUNC_SLOTS; i++) {
++    if (ckt == NULL || g_osdi_trunc_cache[i].key_ckt == ckt) {
++      tfree(g_osdi_trunc_cache[i].insts);
++      g_osdi_trunc_cache[i].key_model = NULL;
++      g_osdi_trunc_cache[i].key_ckt = NULL;
++      g_osdi_trunc_cache[i].key_gen = 0;
++      g_osdi_trunc_cache[i].n_inst = 0;
++    }
++  }
++}
++
++static GENinstance * const *osdi_get_trunc_insts(
++    GENmodel *in_model, CKTcircuit *ckt, int *out_n) {
++  unsigned long long cur_gen = ngspice_ckt_cache_gen();
++  int slot = -1;
++  for (int i = 0; i < OSDI_TRUNC_SLOTS; i++) {
++    if (g_osdi_trunc_cache[i].key_model == in_model &&
++        g_osdi_trunc_cache[i].key_ckt == ckt) {
++      if (g_osdi_trunc_cache[i].key_gen == cur_gen) {
++        *out_n = g_osdi_trunc_cache[i].n_inst;
++        return g_osdi_trunc_cache[i].insts;
++      }
++      slot = i;
++      break;
++    }
++    if (slot < 0 && g_osdi_trunc_cache[i].key_model == NULL)
++      slot = i;
++  }
++  if (slot < 0)
++    slot = (int) (g_osdi_trunc_evict_rr++ % OSDI_TRUNC_SLOTS);
++  int cnt = 0;
++  for (GENmodel *m = in_model; m; m = m->GENnextModel) {
++    for (GENinstance *gi = m->GENinstances; gi; gi = gi->GENnextInstance)
++      cnt++;
++  }
++  GENinstance **arr = NULL;
++  if (cnt > 0) {
++    arr = TMALLOC(GENinstance *, (size_t) cnt);
++    if (arr) {
++      int k = 0;
++      for (GENmodel *m = in_model; m; m = m->GENnextModel) {
++        for (GENinstance *gi = m->GENinstances; gi; gi = gi->GENnextInstance)
++          arr[k++] = gi;
++      }
++    }
++  }
++  tfree(g_osdi_trunc_cache[slot].insts);
++  g_osdi_trunc_cache[slot].key_model = in_model;
++  g_osdi_trunc_cache[slot].key_ckt = ckt;
++  g_osdi_trunc_cache[slot].key_gen = cur_gen;
++  g_osdi_trunc_cache[slot].n_inst = arr ? cnt : 0;
++  g_osdi_trunc_cache[slot].insts = arr;
++  *out_n = g_osdi_trunc_cache[slot].n_inst;
++  return arr;
++}
++#endif
++
+ int OSDItrunc(GENmodel *in_model, CKTcircuit *ckt, double *timestep) {
+   OsdiRegistryEntry *entry = osdi_reg_entry_model(in_model);
+   const OsdiDescriptor *descr = entry->descriptor;
+@@ -19,6 +93,47 @@ int OSDItrunc(GENmodel *in_model, CKTcircuit *ckt, double *timestep) {
+   bool has_boundstep = offset != UINT32_MAX;
+   offset += entry->inst_offset;
+ 
++#ifdef USE_OMP
++  const int threads = omp_get_max_threads();
++  if (threads > 1) {
++    int n_inst = 0;
++    GENinstance * const *insts = osdi_get_trunc_insts(in_model, ckt, &n_inst);
++    if (insts && n_inst >= 64) {
++      const double initial_ts = *timestep;
++      double min_ts = initial_ts;
++      int idx;
++#pragma omp parallel
++      {
++        double local_ts = initial_ts;
++#pragma omp for schedule(static)
++        for (idx = 0; idx < n_inst; idx++) {
++          GENinstance *inst = insts[idx];
++          if (has_boundstep) {
++            double *del = (double *)(((char *)inst) + offset);
++            if (*del < local_ts) {
++              local_ts = *del;
++            }
++          }
++          int state = inst->GENstate + (int)descr->num_states;
++          for (uint32_t i = 0; i < descr->num_nodes; i++) {
++            if (descr->nodes[i].react_residual_off != UINT32_MAX) {
++              CKTterr(state, ckt, &local_ts);
++              state += 2;
++            }
++          }
++        }
++#pragma omp critical
++        {
++          if (local_ts < min_ts)
++            min_ts = local_ts;
++        }
++      }
++      *timestep = min_ts;
++      return 0;
++    }
++  }
++#endif
++
+   for (GENmodel *model = in_model; model; model = model->GENnextModel) {
+     for (GENinstance *inst = model->GENinstances; inst;
+          inst = inst->GENnextInstance) {
+diff --git a/src/spicelib/analysis/cktdest.c b/src/spicelib/analysis/cktdest.c
+index 0bda30c..8270af0 100644
+--- a/src/spicelib/analysis/cktdest.c
++++ b/src/spicelib/analysis/cktdest.c
+@@ -31,6 +31,8 @@ CKTdestroy(CKTcircuit *ckt)
+     if (!ckt)
+         return (E_NOTFOUND);
+ 
++    ngspice_ckt_bump_cache_gen();
++
+ 
+ #ifdef WANT_SENSE2
+     if(ckt->CKTsenInfo){
+diff --git a/src/spicelib/analysis/cktdltm.c b/src/spicelib/analysis/cktdltm.c
+index d27966a..ea7cd64 100644
+--- a/src/spicelib/analysis/cktdltm.c
++++ b/src/spicelib/analysis/cktdltm.c
+@@ -30,6 +30,7 @@ CKTdltMod(CKTcircuit *ckt, GENmodel *m)
+ 	return OK;
+ 
+     *prevp = m->GENnextModel;
++    ngspice_ckt_bump_cache_gen();
+ 
+     for (h = m->GENinstances; h; h = next_i) {
+ 	    next_i = h->GENnextInstance;
+diff --git a/src/spicelib/analysis/cktsetup.c b/src/spicelib/analysis/cktsetup.c
+index 166c17a..5d20d95 100644
+--- a/src/spicelib/analysis/cktsetup.c
++++ b/src/spicelib/analysis/cktsetup.c
+@@ -25,6 +25,20 @@ Author: 1985 Thomas L. Quarles
+ #include "ngspice/cpextern.h"
+ #endif
+ 
++static unsigned long long g_ngspice_ckt_cache_gen = 1;
++
++unsigned long long
++ngspice_ckt_cache_gen(void)
++{
++    return g_ngspice_ckt_cache_gen;
++}
++
++void
++ngspice_ckt_bump_cache_gen(void)
++{
++    g_ngspice_ckt_cache_gen++;
++}
++
+ #define CKALLOC(var,size,type) \
+     if(size && ((var = TMALLOC(type, size)) == NULL)){\
+             return(E_NOMEM);\
+@@ -54,6 +68,7 @@ CKTsetup(CKTcircuit *ckt)
+         return E_PANIC;
+     }
+ 
++    ngspice_ckt_bump_cache_gen();
+     ckt->CKTnumStates=0;
+ 
+ #ifdef WANT_SENSE2
+@@ -154,6 +169,8 @@ CKTunsetup(CKTcircuit *ckt)
+     if (!ckt->CKTisSetup)
+         return OK;
+ 
++    ngspice_ckt_bump_cache_gen();
++
+     for(i=0;i<=ckt->CKTmaxOrder+1;i++) {
+         tfree(ckt->CKTstates[i]);
+     }

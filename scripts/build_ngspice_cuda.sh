@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-command builder for ngspice-cuda (ngspice-47 + NVIDIA cuDSS 1.0 backend).
+# One-command builder for ngspice-cuda (ngspice-47 / pre-master-48 + NVIDIA cuDSS 1.0 backend).
 # Builds both the standalone CLI (`bin/ngspice`) and the shared library (`lib/libngspice.so`)
 # for in-process Python integration (`pyngspice-cuda`) by default.
 #
@@ -12,17 +12,21 @@
 #   CUDA_HOME=/usr/local/cuda ./scripts/build_ngspice_cuda.sh
 #
 # Optional env vars:
-#   USE_CUDA=1|0         Enable CUDA cuDSS backend (default: 1; 0 builds stock CPU KLU CLI + libngspice.so)
-#   BUILD_CLI=1|0        Build standalone CLI binary (default: 1)
-#   BUILD_SHARED=1|0     Build libngspice.so via --with-ngshared (default: 1)
-#   CUDA_ARCH=89|80,89   Override nvcc target arch(s) (default: auto/multi-arch)
-#   HOST_ARCH_FLAGS=...  Host CPU tuning flags (default: -march=native; use -march=x86-64-v3 for clusters)
+#   NGSPICE_VER=47|pre-master-48  Upstream version (default: 47; pre-master-48 needs autoconf >= 2.70, automake, libtool)
+#   NGSPICE_GIT_REF=...           Git commit/branch when NGSPICE_VER=pre-master-48 (default: pinned tested SHA)
+#   USE_CUDA=1|0                  Enable CUDA cuDSS backend (default: 1; 0 builds stock CPU KLU CLI + libngspice.so)
+#   BUILD_CLI=1|0                 Build standalone CLI binary (default: 1)
+#   BUILD_SHARED=1|0              Build libngspice.so via --with-ngshared (default: 1)
+#   CUDA_ARCH=89|80,89            Override nvcc target arch(s) (default: auto/multi-arch)
+#   HOST_ARCH_FLAGS=...           Host CPU tuning flags (default: -march=native; use -march=x86-64-v3 for clusters)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 NGSPICE_VER="${NGSPICE_VER:-47}"
+NGSPICE_GIT_URL="${NGSPICE_GIT_URL:-https://github.com/ngspice/ngspice.git}"
+NGSPICE_GIT_REF="${NGSPICE_GIT_REF:-5314f2386530dcdff888e28e62dd18fd4892a9c0}"
 USE_CUDA="${USE_CUDA:-1}"
 CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 BUILD_ROOT="${BUILD_ROOT:-$REPO_ROOT/build}"
@@ -126,18 +130,43 @@ echo "  JOBS            : $JOBS"
 mkdir -p "$BUILD_ROOT"
 cd "$BUILD_ROOT"
 
-TARBALL="ngspice-${NGSPICE_VER}.tar.gz"
-if [ ! -f "$TARBALL" ]; then
-  echo "Downloading ngspice-${NGSPICE_VER}..."
-  curl -fSL --retry 5 --retry-delay 3 --retry-all-errors -o "$TARBALL" \
-    "https://sourceforge.net/projects/ngspice/files/ng-spice-rework/${NGSPICE_VER}/${TARBALL}/download"
-fi
-
 # Clean prior build trees and cached helper objects so incremental reruns never go stale
 rm -rf "ngspice-${NGSPICE_VER}" "build_obj" "build_shared" "cudss_link" "$BUILD_ROOT"/*.o
-tar -xzf "$TARBALL"
 
-mkdir -p cudss_link
+if [ "$NGSPICE_VER" = "pre-master-48" ]; then
+  PATCH_FILE="$REPO_ROOT/patches/ngspice-pre-master-48-cuda-cudss.patch"
+  for tool in git autoconf automake libtoolize; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+      echo "ERROR: $tool is required when NGSPICE_VER=pre-master-48." >&2
+      exit 1
+    fi
+  done
+  AC_VER="$(autoconf --version 2>/dev/null | head -n 1 | grep -oE '[0-9]+\.[0-9]+' | head -n 1 || true)"
+  if [ -z "$AC_VER" ] || ! awk -v v="$AC_VER" 'BEGIN{ split(v,a,"."); exit !(a[1] > 2 || (a[1] == 2 && a[2] >= 70)) }'; then
+    echo "ERROR: NGSPICE_VER=pre-master-48 requires autoconf >= 2.70 (found ${AC_VER:-unknown})." >&2
+    echo "       Upgrade autoconf (e.g. Ubuntu 22.04+/24.04) or use the default NGSPICE_VER=47." >&2
+    exit 1
+  fi
+  echo "Fetching upstream ngspice pre-master-48 ($NGSPICE_GIT_REF)..."
+  mkdir -p "ngspice-${NGSPICE_VER}"
+  cd "ngspice-${NGSPICE_VER}"
+  git init -q
+  git remote add origin "$NGSPICE_GIT_URL"
+  git fetch --depth 1 origin "$NGSPICE_GIT_REF"
+  git checkout -q FETCH_HEAD
+else
+  PATCH_FILE="$REPO_ROOT/patches/ngspice-${NGSPICE_VER}-cuda-cudss.patch"
+  TARBALL="ngspice-${NGSPICE_VER}.tar.gz"
+  if [ ! -f "$TARBALL" ]; then
+    echo "Downloading ngspice-${NGSPICE_VER}..."
+    curl -fSL --retry 5 --retry-delay 3 --retry-all-errors -o "$TARBALL" \
+      "https://sourceforge.net/projects/ngspice/files/ng-spice-rework/${NGSPICE_VER}/${TARBALL}/download"
+  fi
+  tar -xzf "$TARBALL"
+  cd "ngspice-${NGSPICE_VER}"
+fi
+
+mkdir -p "$BUILD_ROOT/cudss_link"
 EXTRA_LIBS=""
 CUDA_OBJS=""
 EXTRA_RPATH=""
@@ -145,9 +174,13 @@ COMMON_CPPFLAGS=""
 COMMON_LDFLAGS=""
 COMMON_LIBS=""
 
-cd "ngspice-${NGSPICE_VER}"
-echo "Applying ngspice-cuda patch..."
-patch -p1 < "$REPO_ROOT/patches/ngspice-47-cuda-cudss.patch"
+echo "Applying ngspice-cuda patch ($(basename "$PATCH_FILE"))..."
+patch -p1 < "$PATCH_FILE"
+
+if [ "$NGSPICE_VER" = "pre-master-48" ] && [ ! -x "./configure" ]; then
+  echo "Running ./autogen.sh for pre-master-48..."
+  ./autogen.sh
+fi
 
 if [ "$USE_CUDA" != "0" ]; then
   # Create local libcudss.so symlink if distribution ships only libcudss.so.1 / .so.0

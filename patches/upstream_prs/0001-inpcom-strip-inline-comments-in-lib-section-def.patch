@@ -1,0 +1,81 @@
+From 3f929d67255fa96920f62d4ea583ac7c61544c19 Mon Sep 17 00:00:00 2001
+From: Kentaro Yoshioka <kentaroy47@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:00:11 +0900
+Subject: [PATCH 1/5] inpcom: strip inline comments in is_section_definition()
+
+inp_read() calls is_section_definition() on raw input lines before
+comment stripping runs. A section header with an inline comment such as
+'.lib fast // fast corner' leaves trailing tokens after the section
+name, causing is_section_definition() to return FALSE and silently skip
+the requested corner section. Conversely, bare '.lib', '.lib // comment',
+'.lib ;comment', or '.libfoo' can be misclassified as section headers.
+
+Strip inline comments on a stack-buffered temporary copy with
+inp_stripcomments_line(tmp, FALSE, TRUE), guard the '.lib' token
+boundary, and reject empty or ';'-prefixed section tokens.
+---
+ src/frontend/inpcom.c | 34 +++++++++++++++++++++++++++-------
+ 1 file changed, 27 insertions(+), 7 deletions(-)
+
+diff --git a/src/frontend/inpcom.c b/src/frontend/inpcom.c
+index cbdd7a9..9e2af31 100644
+--- a/src/frontend/inpcom.c
++++ b/src/frontend/inpcom.c
+@@ -522,30 +522,50 @@ static struct library *find_lib(char *name, const char *section)
+ static bool is_section_definition(char *line, const char *name)
+ {
+     char *s, *t, *y;
+-    char keep_char;
+     bool found;
++    char stack_buf[256];
++    size_t len;
++    char *tmp;
+ 
+-    if (!ciprefix(".lib", line))
++    if (!ciprefix(".lib", line) || (!isspace_c(line[4]) && line[4] != '\0'))
+         return FALSE;
+ 
+-    s = skip_non_ws(line);
++    /* Strip inline comments (//, ;, $) on a temporary copy so `.lib fast // comment`
++     * is still recognized during raw inp_read() before comment stripping runs. */
++    len = strlen(line);
++    tmp = (len < sizeof(stack_buf)) ? stack_buf : TMALLOC(char, len + 1);
++    memcpy(tmp, line, len + 1);
++    inp_stripcomments_line(tmp, FALSE, TRUE);
++
++    s = skip_non_ws(tmp);
+     while (isspace_c(*s) || isquote(*s))
+         s++;
++    if (!*s || *s == ';') {
++        if (tmp != stack_buf)
++            tfree(tmp);
++        return FALSE;
++    }
+     for (t = s; *t && !isspace_c(*t) && !isquote(*t); t++)
+         ;
+     y = t;
+     while (isspace_c(*y) || isquote(*y))
+         y++;
+ 
+-    if (*y)
++    if (*y) {
++        if (tmp != stack_buf)
++            tfree(tmp);
+         return FALSE;
+-    if (!name)
++    }
++    if (!name) {
++        if (tmp != stack_buf)
++            tfree(tmp);
+         return TRUE;
++    }
+ 
+-    keep_char = *t;
+     *t = '\0';
+     found = (strcasecmp(name, s) == 0);
+-    *t = keep_char;
++    if (tmp != stack_buf)
++        tfree(tmp);
+ 
+     return found;
+ }

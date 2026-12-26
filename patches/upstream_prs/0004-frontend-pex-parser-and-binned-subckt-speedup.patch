@@ -1,0 +1,809 @@
+From 3ee9e6a03571302e35fdc8f78c0cd0365394f1bb Mon Sep 17 00:00:00 2001
+From: Kentaro Yoshioka <kentaroy47@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:02:44 +0900
+Subject: [PATCH 4/5] frontend: speed up large PEX netlist parsing and binned
+ subckt expansion
+
+Eliminate quadratic frontend hotspots on large multi-bin PDK and
+post-layout RC netlists with zero semantic change:
+- Hash-indexed parameter lookup in inp_quote_params() (O(L) instead of
+  O(L * P) repeated strstr scans across every line).
+- O(1) hash deduplication in add_to_sourcepath() and direct CWD /
+  user-sourcepath / local-dir stat() fast path in inp_pathresolve_at()
+  (resetting inp_sp_user_count at end of inp_readall()).
+- O(1) subcircuit map + fast plain-numeric R/C skip in
+  rem_unused_subckts_models().
+- Resolve nested .lib calls inside .include files relative to
+  ngdirname(t->linesource) before falling back to lib->habitat.
+- Pre-parse wmin/wmax/lmin/lmax bin bounds once per .subckt definition
+  and copy only matching .model cards in inp_deckcopy_binned().
+---
+ src/frontend/inpcom.c | 355 ++++++++++++++++++++++++++++++++++--------
+ src/frontend/subckt.c | 219 +++++++++++++-------------
+ 2 files changed, 391 insertions(+), 183 deletions(-)
+
+diff --git a/src/frontend/inpcom.c b/src/frontend/inpcom.c
+index 9e2af31..4f2894e 100644
+--- a/src/frontend/inpcom.c
++++ b/src/frontend/inpcom.c
+@@ -49,6 +49,7 @@ Author: 1985 Wayne A. Christopher
+ #include "ngspice/stringskip.h"
+ #include "ngspice/stringutil.h"
+ #include "ngspice/wordlist.h"
++#include "ngspice/hash.h"
+ #include "subckt.h"
+ #include "variable.h"
+ 
+@@ -217,6 +218,30 @@ static struct inp_read_t inp_read( FILE *fp, int call_depth, const char *dir_nam
+     const char* file_name, const char *lib_section, bool comfile, bool intfile,
+     FileEncoding enc);
+ 
++static NGHASHPTR inp_sp_seen_ht = NULL;
++static int inp_sp_user_count = 0;
++
++static bool is_plain_numeric_rc_line(const char *line)
++{
++    if (*line != 'r' && *line != 'c')
++        return FALSE;
++    const char *s = skip_non_ws(line); /* skip refdes */
++    s = skip_ws(s);
++    if (!*s) return FALSE;
++    s = skip_non_ws(s); /* skip node1 */
++    s = skip_ws(s);
++    if (!*s) return FALSE;
++    s = skip_non_ws(s); /* skip node2 */
++    s = skip_ws(s);
++    if (!*s) return FALSE;
++    /* If 4th token starts with digit/sign/dot and there is no 5th token, it is a pure numeric R/C */
++    if (!isdigit_c(*s) && *s != '.' && *s != '+' && *s != '-')
++        return FALSE;
++    s = skip_non_ws(s);
++    s = skip_ws(s);
++    return (*s == '\0') ? TRUE : FALSE;
++}
++
+ 
+ #ifdef XSPICE
+ static int inp_poly_2g6_compat(struct card* deck);
+@@ -1088,6 +1113,19 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
+     struct inp_read_t rv;
+ 
+     num_libraries = 0;
++    if (inp_sp_seen_ht) {
++        nghash_free(inp_sp_seen_ht, NULL, NULL);
++        inp_sp_seen_ht = NULL;
++    }
++    inp_sp_seen_ht = nghash_init(64);
++    inp_sp_user_count = 0;
++    {
++        struct variable *v_sp = NULL;
++        if (cp_getvar("sourcepath", CP_LIST, &v_sp, 0)) {
++            for (; v_sp; v_sp = v_sp->va_next)
++                inp_sp_user_count++;
++        }
++    }
+     /* set the members of the compatibility structure */
+     set_compat_mode();
+ 
+@@ -1098,6 +1136,12 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
+     rv = inp_read(fp, 0, dir_name, file_name, NULL, comfile, intfile, ENCODING_UNKNOWN);
+     cc = rv.cc;
+ 
++    if (inp_sp_seen_ht) {
++        nghash_free(inp_sp_seen_ht, NULL, NULL);
++        inp_sp_seen_ht = NULL;
++    }
++    inp_sp_user_count = 0;
++
+     /* skip all pre-processing for expanded input files created by 'listing r',
+     but evaluate number of lines in input deck */
+     if (cc && ciprefix("* expanded deck of", cc->line)) {
+@@ -2312,12 +2356,59 @@ static char *inp_pathresolve_at(const char *name, const char *dir)
+         }
+     }
+ 
++#ifndef _WIN32
+     /*
+-     * Try in current dir and then in the actual dir the file was read.
+-     * Current dir . is needed to correctly support absolute paths in
+-     * sourcepath
++     * Fast direct stat() preserving exact stock CWD > user-configured sourcepath > dir
++     * precedence without O(F*D) failing stat() walks across auto-appended PDK dirs.
+      */
++    {
++        struct stat st;
++        DS_CREATE(ds, 128);
++        if (ds_cat_printf(&ds, ".%c%s", DIR_TERM, name) == 0 &&
++            stat(ds_get_buf(&ds), &st) == 0) {
++            char * const r = dup_string(ds_get_buf(&ds), ds_get_length(&ds));
++            ds_free(&ds);
++            return r;
++        }
++        /* Check user-configured sourcepath entries present before inp_readall() */
++        if (inp_sp_user_count > 0) {
++            struct variable *v_sp = NULL;
++            if (cp_getvar("sourcepath", CP_LIST, &v_sp, 0)) {
++                int idx = 0;
++                for (; v_sp && idx < inp_sp_user_count; v_sp = v_sp->va_next, idx++) {
++                    if (v_sp->va_type != CP_STRING || !v_sp->va_string ||
++                        strcmp(v_sp->va_string, ".") == 0)
++                        continue;
++                    ds_clear(&ds);
++                    if (ds_cat_printf(&ds, "%s%s.%c%s",
++                                      v_sp->va_string, DIR_PATHSEP, DIR_TERM, name) == 0 &&
++                        stat(ds_get_buf(&ds), &st) == 0) {
++                        char * const r = dup_string(ds_get_buf(&ds), ds_get_length(&ds));
++                        ds_free(&ds);
++                        return r;
++                    }
++                }
++            }
++        }
++        ds_clear(&ds);
++        int rc_ds = 0;
++        rc_ds |= ds_cat_str(&ds, dir);
++        const size_t n = ds_get_length(&ds);
++        const char ch_last = n > 0 ? dir[n - 1] : '\0';
++        if (ch_last != DIR_TERM) {
++            rc_ds |= ds_cat_char(&ds, DIR_TERM);
++        }
++        rc_ds |= ds_cat_str(&ds, name);
++        if (rc_ds == 0 && stat(ds_get_buf(&ds), &st) == 0) {
++            char * const r = dup_string(ds_get_buf(&ds), ds_get_length(&ds));
++            ds_free(&ds);
++            return r;
++        }
++        ds_free(&ds);
++    }
++#endif
+ 
++    /* Fall back to full sourcepath resolution (exact upstream semantics) */
+     {
+         DS_CREATE(ds, 100);
+         if (ds_cat_printf(&ds, ".%c%s", DIR_TERM, name) != 0) {
+@@ -3272,7 +3363,7 @@ static void nlist_destroy(struct nlist *nlist)
+ 
+ static void get_subckts_for_subckt(struct card *start_card, char *subckt_name,
+         struct nlist *used_subckts, struct nlist *used_models,
+-        bool has_models)
++        bool has_models, NGHASHPTR subckt_map)
+ {
+     struct card *card;
+     int first_new_subckt = used_subckts->num_names;
+@@ -3280,7 +3371,17 @@ static void get_subckts_for_subckt(struct card *start_card, char *subckt_name,
+     bool found_subckt = FALSE;
+     int i, fence;
+ 
+-    for (card = start_card; card; card = card->nextcard) {
++    if (subckt_map) {
++        card = (struct card *) nghash_find(subckt_map, subckt_name);
++        if (!card)
++            return;
++        found_subckt = TRUE;
++        card = card->nextcard;
++    } else {
++        card = start_card;
++    }
++
++    for (; card; card = card->nextcard) {
+ 
+         char *line = card->line;
+ 
+@@ -3292,7 +3393,7 @@ static void get_subckts_for_subckt(struct card *start_card, char *subckt_name,
+                 found_subckt)
+             break;
+ 
+-        if (ciprefix(".subckt", line) || ciprefix(".macro", line)) {
++        if (!found_subckt && (ciprefix(".subckt", line) || ciprefix(".macro", line))) {
+             char *curr_subckt_name = get_subckt_model_name(line);
+ 
+             if (strcmp(curr_subckt_name, subckt_name) == 0)
+@@ -3311,6 +3412,8 @@ static void get_subckts_for_subckt(struct card *start_card, char *subckt_name,
+                 nlist_adjoin(used_models, model_name);
+             }
+             else if (has_models) {
++                if (is_plain_numeric_rc_line(line))
++                    continue;
+                 int num_terminals = get_number_terminals(line);
+                 if (num_terminals != 0) {
+                     char *model_name = get_model_name(line, num_terminals);
+@@ -3327,7 +3430,7 @@ static void get_subckts_for_subckt(struct card *start_card, char *subckt_name,
+     fence = used_subckts->num_names;
+     for (i = first_new_subckt; i < fence; i++)
+         get_subckts_for_subckt(start_card, used_subckts->names[i],
+-                used_subckts, used_models, has_models);
++                used_subckts, used_models, has_models, subckt_map);
+ }
+ 
+ 
+@@ -3344,6 +3447,7 @@ void comment_out_unused_subckt_models(struct card *start_card)
+     int i = 0, fence;
+     bool processing_subckt = FALSE, remove_subckt = FALSE, has_models = FALSE;
+     int skip_control = 0, nested_subckt = 0;
++    NGHASHPTR subckt_map = nghash_init(128);
+ 
+     used_subckts = nlist_allocate(100);
+     used_models = nlist_allocate(100);
+@@ -3355,6 +3459,12 @@ void comment_out_unused_subckt_models(struct card *start_card)
+             has_models = TRUE;
+         if (ciprefix(".para", card->line) && !strchr(card->line, '='))
+             *card->line = '*';
++        if (subckt_map && (ciprefix(".subckt", card->line) || ciprefix(".macro", card->line))) {
++            char *sname = get_subckt_model_name(card->line);
++            if (sname && *sname && !nghash_find(subckt_map, sname))
++                nghash_insert(subckt_map, sname, card);
++            tfree(sname);
++        }
+     }
+ 
+     for (card = start_card; card; card = card->nextcard) {
+@@ -3397,6 +3507,8 @@ void comment_out_unused_subckt_models(struct card *start_card)
+                 nlist_adjoin(used_models, model_name);
+             }
+             else if (has_models) {
++                if (is_plain_numeric_rc_line(line))
++                    continue;
+                 /* This is a preliminary version, until we have found a
+                    reliable method to detect the model name out of the input
+                    line (Many options have to be taken into account.). */
+@@ -3415,7 +3527,9 @@ void comment_out_unused_subckt_models(struct card *start_card)
+     fence = used_subckts->num_names;
+     for (i = 0; i < fence; i++)
+         get_subckts_for_subckt(start_card, used_subckts->names[i],
+-                used_subckts, used_models, has_models);
++                used_subckts, used_models, has_models, subckt_map);
++    if (subckt_map)
++        nghash_free(subckt_map, NULL, NULL);
+ 
+     /* comment out any unused subckts, currently only at top level */
+     for (card = start_card; card; card = card->nextcard) {
+@@ -4057,8 +4171,12 @@ static struct card *expand_section_ref(struct card *c, const char *dir_name)
+             for (; t; t = t->nextcard) {
+                 if (ciprefix(".endl", t->line))
+                     break;
+-                if (ciprefix(".lib", t->line))
+-                    t = expand_section_ref(t, lib->habitat);
++                if (ciprefix(".lib", t->line)) {
++                    char *sub_dir = (t->linesource && t->linesource[0])
++                        ? ngdirname(t->linesource) : NULL;
++                    t = expand_section_ref(t, sub_dir ? sub_dir : lib->habitat);
++                    tfree(sub_dir);
++                }
+             }
+             if (!t) {
+                 fprintf(stderr, "ERROR, .endl not found\n");
+@@ -8818,15 +8936,45 @@ static void inp_delete_funcs(struct func_temper *f)
+ 
+ 
+ /* look for unquoted parameters and quote them */
+-/* FIXME, this function seems to be useless and/or buggy and/or naive */
++/* O(L_line) hash-accelerated equivalent of upstream O(L_deck * num_params) scan */
+ static void inp_quote_params(struct card *c, struct card *end_c,
+         struct dependency *deps, int num_params)
+ {
+     bool in_control = FALSE;
++    NGHASHPTR param_ht = NULL;
++    bool use_fast = (num_params > 0);
++    bool has_num_param = FALSE;
+ 
+     if (cp_getvar("no_auto_braces", CP_BOOL, NULL, 0))
+         return;
+ 
++    if (use_fast) {
++        param_ht = nghash_init(num_params > 16 ? num_params : 16);
++        if (!param_ht) {
++            use_fast = FALSE;
++        } else {
++            for (int i = 0; i < num_params; i++) {
++                const char *pn = deps[i].param_name;
++                if (!pn || !*pn) continue;
++                if (isdigit_c(*pn) || *pn == '.' || *pn == '+' || *pn == '-')
++                    has_num_param = TRUE;
++                for (const char *q = pn; *q; q++) {
++                    if (isspace_c(*q) || *q == '=' || *q == ',' || *q == ')') {
++                        use_fast = FALSE;
++                        break;
++                    }
++                }
++                if (!use_fast) break;
++                if (!nghash_find(param_ht, (void *) pn))
++                    nghash_insert(param_ht, (void *) pn, (void *) (intptr_t) (i + 1));
++            }
++            if (!use_fast) {
++                nghash_free(param_ht, NULL, NULL);
++                param_ht = NULL;
++            }
++        }
++    }
++
+     for (; c && c != end_c; c = c->nextcard) {
+ 
+         int i, j, num_terminals;
+@@ -8857,77 +9005,136 @@ static void inp_quote_params(struct card *c, struct card *end_c,
+         if (strchr("fhmouydqjzswx", *curr_line))
+             num_terminals++;
+ 
+-        for (i = 0; i < num_params; i++) {
+-
+-            char *s = curr_line;
+-
+-            for (j = 0; j < num_terminals + 1; j++)
+-                s = skip_token(s);
+-
+-            while ((s = ya_search_identifier(
+-                            s, deps[i].param_name, curr_line)) != NULL) {
+-
+-                char *rest = s + strlen(deps[i].param_name);
+-
+-                if (s > curr_line && (isspace_c(s[-1]) || s[-1] == '=' || s[-1] == ',') &&
+-                        (isspace_c(*rest) || *rest == '\0'  || *rest == ',' || *rest == ')')) {
+-                    int prefix_len;
+-
+-                    if (isspace_c(s[-1])) {
+-                        s = skip_back_ws(s, curr_line);
+-                        if (s > curr_line && s[-1] == '{')
+-                            s--;
++        /* Hoist token skip outside parameter check */
++        char *s_start = curr_line;
++        for (j = 0; j < num_terminals + 1; j++)
++            s_start = skip_token(s_start);
++
++        if (num_params > 0 && *s_start != '\0') {
++            if (use_fast) {
++                size_t scan_off = (size_t) (s_start - curr_line);
++                char tbuf[256];
++                while (curr_line[scan_off] != '\0') {
++                    char ch = curr_line[scan_off];
++                    if (isspace_c(ch) || ch == '=' || ch == ',' || ch == ')') {
++                        scan_off++;
++                        continue;
+                     }
+-
+-                    if (isspace_c(*rest)) {
+-                        /* possible case: "{  length }" -> {length} */
+-                        rest = skip_ws(rest);
+-                        if (*rest == '}')
+-                            rest++;
+-                        else
+-                            rest--;
++                    size_t tok_start = scan_off;
++                    while (curr_line[scan_off] != '\0' &&
++                           !isspace_c(curr_line[scan_off]) &&
++                           curr_line[scan_off] != '=' &&
++                           curr_line[scan_off] != ',' &&
++                           curr_line[scan_off] != ')') {
++                        scan_off++;
++                    }
++                    size_t tok_len = scan_off - tok_start;
++                    char left_ch = (tok_start > 0) ? curr_line[tok_start - 1] : '\0';
++                    char right_ch = curr_line[scan_off];
++                    if (!(tok_start > 0 && (isspace_c(left_ch) || left_ch == '=' || left_ch == ',')))
++                        continue;
++                    if (!(isspace_c(right_ch) || right_ch == '\0' || right_ch == ',' || right_ch == ')'))
++                        continue;
++                    if (!has_num_param) {
++                        char c0 = curr_line[tok_start];
++                        if (isdigit_c(c0) || c0 == '.' || c0 == '+' || c0 == '-')
++                            continue;
++                    }
++                    char *probe = tbuf;
++                    if (tok_len >= sizeof(tbuf))
++                        probe = TMALLOC(char, tok_len + 1);
++                    memcpy(probe, curr_line + tok_start, tok_len);
++                    probe[tok_len] = '\0';
++                    void *hit = nghash_find(param_ht, probe);
++                    if (probe != tbuf)
++                        tfree(probe);
++                    if (hit) {
++                        int pidx = (int) ((intptr_t) hit - 1);
++                        const char *pname = deps[pidx].param_name;
++                        char *s = curr_line + tok_start;
++                        char *rest = curr_line + scan_off;
++                        int prefix_len;
++
++                        if (isspace_c(s[-1])) {
++                            s = skip_back_ws(s, curr_line);
++                            if (s > curr_line && s[-1] == '{')
++                                s--;
++                        }
++                        if (isspace_c(*rest)) {
++                            rest = skip_ws(rest);
++                            if (*rest == '}')
++                                rest++;
++                            else
++                                rest--;
++                        }
++                        prefix_len = (int) (s - curr_line);
++                        curr_line = tprintf("%.*s {%s}%s", prefix_len, curr_line, pname, rest);
++                        scan_off = (size_t) prefix_len + strlen(pname) + 3;
++                        tfree(c->line);
++                        c->line = curr_line;
+                     }
+-
+-                    prefix_len = (int) (s - curr_line);
+-
+-                    curr_line = tprintf("%.*s {%s}%s", prefix_len, curr_line,
+-                            deps[i].param_name, rest);
+-                    s = curr_line + prefix_len + strlen(deps[i].param_name) +
+-                            3;
+-
+-                    tfree(c->line);
+-                    c->line = curr_line;
+                 }
+-                else {
+-                    s += strlen(deps[i].param_name);
++            } else {
++                for (i = 0; i < num_params; i++) {
++                    char *s = curr_line;
++                    for (j = 0; j < num_terminals + 1; j++)
++                        s = skip_token(s);
++                    while ((s = ya_search_identifier(
++                                    s, deps[i].param_name, curr_line)) != NULL) {
++                        char *rest = s + strlen(deps[i].param_name);
++                        if (s > curr_line && (isspace_c(s[-1]) || s[-1] == '=' || s[-1] == ',') &&
++                                (isspace_c(*rest) || *rest == '\0'  || *rest == ',' || *rest == ')')) {
++                            int prefix_len;
++                            if (isspace_c(s[-1])) {
++                                s = skip_back_ws(s, curr_line);
++                                if (s > curr_line && s[-1] == '{')
++                                    s--;
++                            }
++                            if (isspace_c(*rest)) {
++                                rest = skip_ws(rest);
++                                if (*rest == '}')
++                                    rest++;
++                                else
++                                    rest--;
++                            }
++                            prefix_len = (int) (s - curr_line);
++                            curr_line = tprintf("%.*s {%s}%s", prefix_len, curr_line,
++                                    deps[i].param_name, rest);
++                            s = curr_line + prefix_len + strlen(deps[i].param_name) + 3;
++                            tfree(c->line);
++                            c->line = curr_line;
++                        } else {
++                            s += strlen(deps[i].param_name);
++                        }
++                    }
+                 }
+             }
+         }
+         /* Now check if we have nested {..{  }...}, which is not accepted by numparam code.
+            Replace the inner { } by ( ). Do this only when this is not a behavioral device
+            which will become a B source. B source handling is special in inp.c. */
+-        char* cut_line = c->line;
+-        if (!b_transformation_wanted(cut_line)) {
+-            cut_line = strchr(cut_line, '{');
+-            if (cut_line) {
+-                int level = 1;
+-                cut_line++;
+-                while (*cut_line != '\0') {
+-                    if (*cut_line == '{') {
+-                        level++;
+-                        if (level > 1)
+-                            *cut_line = '(';
+-                    }
+-                    else if (*cut_line == '}') {
+-                        if (level > 1)
+-                            *cut_line = ')';
+-                        level--;
+-                    }
+-                    cut_line++;
++        char* cut_line = strchr(c->line, '{');
++        if (cut_line && !b_transformation_wanted(c->line)) {
++            int level = 1;
++            cut_line++;
++            while (*cut_line != '\0') {
++                if (*cut_line == '{') {
++                    level++;
++                    if (level > 1)
++                        *cut_line = '(';
++                }
++                else if (*cut_line == '}') {
++                    if (level > 1)
++                        *cut_line = ')';
++                    level--;
+                 }
++                cut_line++;
+             }
+         }
+     }
++
++    if (param_ht)
++        nghash_free(param_ht, NULL, NULL);
+ }
+ 
+ /* VDMOS special:
+@@ -10275,6 +10482,11 @@ int add_to_sourcepath(const char* filepath, const char* path)
+     else
+         fpath = ngdirname(filepath);
+ 
++    if (fpath && inp_sp_seen_ht && nghash_find(inp_sp_seen_ht, fpath) != NULL) {
++        tfree(fpath);
++        return 0;
++    }
++
+     if (fpath)
+         addwl = cp_doglob(cp_lexer(fpath));
+     else
+@@ -10305,6 +10517,8 @@ int add_to_sourcepath(const char* filepath, const char* path)
+                 scan_new = next;
+             }
+             if (!addwl) {
++                if (inp_sp_seen_ht && !nghash_find(inp_sp_seen_ht, fpath))
++                    nghash_insert(inp_sp_seen_ht, fpath, (void *) (intptr_t) 1);
+                 wl_free(startwl);
+                 wl_free(wl);
+                 tfree(fpath);
+@@ -10331,6 +10545,9 @@ int add_to_sourcepath(const char* filepath, const char* path)
+ 
+     com_set(startwl);
+ 
++    if (inp_sp_seen_ht && !nghash_find(inp_sp_seen_ht, fpath))
++        nghash_insert(inp_sp_seen_ht, fpath, (void *) (intptr_t) 1);
++
+     wl_free(startwl);
+     tfree(fpath);
+     return 0;
+diff --git a/src/frontend/subckt.c b/src/frontend/subckt.c
+index 424647a..600fa14 100644
+--- a/src/frontend/subckt.c
++++ b/src/frontend/subckt.c
+@@ -119,6 +119,12 @@ static struct tab {
+ } *table;
+ 
+ 
++struct su_bin_card {
++    struct card *card;
++    bool has_bounds;
++    double wmin, wmax, lmin, lmax;
++};
++
+ /*---------------------------------------------------------------------
+  *  subs is the linked list which holds the .subckt definitions
+  *  found during processing.
+@@ -128,9 +134,95 @@ struct subs {
+     char *su_args;          /* The .subckt arguments, space separated. */
+     int su_numargs;
+     struct card *su_def;    /* Pointer to the .subckt definition. */
++    struct su_bin_card *su_bins;
++    int su_nbins;
++    bool su_bins_parsed;
++    bool su_has_inst_wnflag;
+     struct subs *su_next;
+ };
+ 
++static void
++subckt_parse_bins(struct subs *sss)
++{
++    int cnt = 0;
++    for (struct card *d = sss->su_def; d; d = d->nextcard)
++        cnt++;
++    sss->su_bins_parsed = TRUE;
++    sss->su_has_inst_wnflag = su_has_wnflag(sss->su_def);
++    if (cnt <= 0)
++        return;
++    sss->su_bins = TMALLOC(struct su_bin_card, (size_t) cnt);
++    sss->su_nbins = cnt;
++    int idx = 0;
++    for (struct card *d = sss->su_def; d; d = d->nextcard, idx++) {
++        sss->su_bins[idx].card = d;
++        sss->su_bins[idx].has_bounds = FALSE;
++        if (!ciprefix(".model", d->line))
++            continue;
++        char *curr_line = d->line;
++        char *p;
++        int err;
++        double fwmin, fwmax, flmin, flmax;
++        p = strstr(curr_line, " wmin=");
++        if (!p) continue;
++        p += 6; fwmin = INPevaluate(&p, &err, 0);
++        if (err) continue;
++        p = strstr(curr_line, " wmax=");
++        if (!p) continue;
++        p += 6; fwmax = INPevaluate(&p, &err, 0);
++        if (err) continue;
++        p = strstr(curr_line, " lmin=");
++        if (!p) continue;
++        p += 6; flmin = INPevaluate(&p, &err, 0);
++        if (err) continue;
++        p = strstr(curr_line, " lmax=");
++        if (!p) continue;
++        p += 6; flmax = INPevaluate(&p, &err, 0);
++        if (err) continue;
++        sss->su_bins[idx].has_bounds = TRUE;
++        sss->su_bins[idx].wmin = fwmin;
++        sss->su_bins[idx].wmax = fwmax;
++        sss->su_bins[idx].lmin = flmin;
++        sss->su_bins[idx].lmax = flmax;
++    }
++}
++
++static struct card *
++inp_deckcopy_binned(struct subs *sss, double csw, double csw2, double csl, double outermax)
++{
++    if (!sss->su_bins_parsed)
++        subckt_parse_bins(sss);
++    bool inst_wnflag = sss->su_has_inst_wnflag;
++    struct card *head = NULL, *tail = NULL;
++    for (int i = 0; i < sss->su_nbins; i++) {
++        struct su_bin_card *b = &sss->su_bins[i];
++        if (b->has_bounds &&
++            !(INPbinMatch(csl, b->lmin, b->lmax, csw, b->wmin, b->wmax, outermax) > 0 ||
++              (inst_wnflag &&
++               INPbinMatch(csl, b->lmin, b->lmax, csw2, b->wmin, b->wmax, outermax) > 0)))
++            continue;
++        struct card *src = b->card;
++        struct card *nc = TMALLOC(struct card, 1);
++        nc->linenum = src->linenum;
++        nc->linenum_orig = src->linenum_orig;
++        nc->line = copy(src->line);
++        nc->linesource = src->linesource;
++        nc->error = copy(src->error);
++        nc->actualLine = src->actualLine ? inp_deckcopy(src->actualLine) : NULL;
++        nc->compmod = src->compmod;
++        nc->nextcard = NULL;
++        nc->w = src->w;
++        nc->l = src->l;
++        nc->nf = src->nf;
++        if (tail)
++            tail->nextcard = nc;
++        else
++            head = nc;
++        tail = nc;
++    }
++    return head;
++}
++
+ 
+ /* orig_modnames is the list of original model names, modnames is the
+  * list of translated names (i.e. after subckt expansion)
+@@ -510,6 +602,9 @@ doit(struct card *deck, wordlist *modnames) {
+                     sss->su_name = gettok(&s);
+                     sss->su_args = copy(s);
+                     sss->su_def = c->nextcard;
++                    sss->su_bins = NULL;
++                    sss->su_nbins = 0;
++                    sss->su_bins_parsed = FALSE;
+ 
+                     /* count the number of args in the .subckt line */
+                     sss->su_numargs = 0;
+@@ -633,121 +728,16 @@ doit(struct card *deck, wordlist *modnames) {
+                  */
+                 if (sss) {
+ //                    tprint(sss->su_def);
+-                    struct card *su_deck = inp_deckcopy(sss->su_def);
+-                    /* If we have modern PDKs, we have to reduce the amount of memory required.
+-                       We try to reduce the models to the one really used.
+-                       Otherwise su_deck is full of unused binning models.*/
++                    /* If we have modern PDKs, pre-parse bin bounds once per subckt
++                       and copy only the matching binned .model card(s). */
++                    struct card *su_deck;
+                     if ((newcompat.hs || newcompat.spe) && c->w > 0 && c->l > 0) {
+-                        /* extract wmin, wmax, lmin, lmax */
+-                        struct card* new_deck = su_deck;
+-                        struct card* prev = NULL;
+-                        /* wnflag on a MOS line of the subcircuit overrides the
+-                           option, and may be an expression: then keep the cards
+-                           for both w/nf and w, INPgetModBin() will choose */
+-                        bool inst_wnflag = su_has_wnflag(su_deck);
+-                        while (su_deck) {
+-                            if (!ciprefix(".model", su_deck->line)) {
+-                                prev = su_deck;
+-                                su_deck = su_deck->nextcard;
+-                                    continue;
+-                            }
+-
+-                            char* curr_line = su_deck->line;
+-                            double fwmin, fwmax, flmin, flmax;
+-                            char *wmin = strstr(curr_line, " wmin=");
+-                            if (wmin) {
+-                                int err;
+-                                wmin = wmin + 6;
+-                                fwmin = INPevaluate(&wmin, &err, 0);
+-                                if (err) {
+-                                    prev = su_deck;
+-                                    su_deck = su_deck->nextcard;
+-                                    continue;
+-                                }
+-                            }
+-                            else {
+-                                prev = su_deck;
+-                                su_deck = su_deck->nextcard;
+-                                continue;
+-                            }
+-                            char *wmax = strstr(curr_line, " wmax=");
+-                            if (wmax) {
+-                                int err;
+-                                wmax = wmax + 6;
+-                                fwmax = INPevaluate(&wmax, &err, 0);
+-                                if (err) {
+-                                    prev = su_deck;
+-                                    su_deck = su_deck->nextcard;
+-                                    continue;
+-                                }
+-                            }
+-                            else {
+-                                prev = su_deck;
+-                                su_deck = su_deck->nextcard;
+-                                continue;
+-                            }
+-
+-                            char* lmin = strstr(curr_line, " lmin=");
+-                            if (lmin) {
+-                                int err;
+-                                lmin = lmin + 6;
+-                                flmin = INPevaluate(&lmin, &err, 0);
+-                                if (err) {
+-                                    prev = su_deck;
+-                                    su_deck = su_deck->nextcard;
+-                                    continue;
+-                                }
+-                            }
+-                            else {
+-                                prev = su_deck;
+-                                su_deck = su_deck->nextcard;
+-                                continue;
+-                            }
+-                            char* lmax = strstr(curr_line, " lmax=");
+-                            if (lmax) {
+-                                int err;
+-                                lmax = lmax + 6;
+-                                flmax = INPevaluate(&lmax, &err, 0);
+-                                if (err) {
+-                                    prev = su_deck;
+-                                    su_deck = su_deck->nextcard;
+-                                    continue;
+-                                }
+-                            }
+-                            else {
+-                                prev = su_deck;
+-                                su_deck = su_deck->nextcard;
+-                                continue;
+-                            }
+-
+-                            double csl = scale * c->l;
+-                            /* w per finger, or total w if wnflag is 0 */
+-                            double csw = scale * c->w / (wnflag ? c->nf : 1.);
+-                            /* the other width, if wnflag is given on the instance */
+-                            double csw2 = scale * c->w / (wnflag ? 1. : c->nf);
+-                            /* keep the card if INPgetModBin() may choose it */
+-                            if (INPbinMatch(csl, flmin, flmax, csw, fwmin, fwmax, outermax) > 0 ||
+-                                (inst_wnflag &&
+-                                 INPbinMatch(csl, flmin, flmax, csw2, fwmin, fwmax, outermax) > 0)) {
+-                                /* use the current .model card */
+-                                prev = su_deck;
+-                                su_deck = su_deck->nextcard;
+-                                continue;
+-                            }
+-                            else {
+-                                /* drop the card.  It may be the first of
+-                                   the subcircuit, with no card before it:
+-                                   then the deck begins behind it. */
+-                                struct card* tmpcard = su_deck->nextcard;
+-                                line_free_x(su_deck, FALSE);
+-                                if (prev)
+-                                    prev->nextcard = tmpcard;
+-                                else
+-                                    new_deck = tmpcard;
+-                                su_deck = tmpcard;
+-                            }
+-                        }
+-                        su_deck = new_deck;
++                        double csl = scale * c->l;
++                        double csw = scale * c->w / (wnflag ? c->nf : 1.);
++                        double csw2 = scale * c->w / (wnflag ? 1. : c->nf);
++                        su_deck = inp_deckcopy_binned(sss, csw, csw2, csl, outermax);
++                    } else {
++                        su_deck = inp_deckcopy(sss->su_def);
+                     }
+ 
+                     if (!su_deck) {
+@@ -826,6 +816,7 @@ doit(struct card *deck, wordlist *modnames) {
+ 
+         tfree(subs->su_name);
+         tfree(subs->su_args);
++        tfree(subs->su_bins);
+         line_free(subs->su_def, TRUE);
+         tfree(subs);
+ 
