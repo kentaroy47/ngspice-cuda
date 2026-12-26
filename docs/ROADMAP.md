@@ -98,7 +98,7 @@
   - **Design 1 (`N=38.3k`, Full R+C+CC, 257 cyc)**: **`32.98 min`** (`-23.9%` vs. v0.5 unmod, **`1.36×` faster** than 16T Commercial High-Perf `44.9 min`, **`256/256 (100%) ≤ 1 LSB`**, `RMS 0.204 LSB`, `max 0.50 LSB`, `ΔENOB -0.030 b`, `singular = 0`).
   - **Design 2 (`N=33.5k`, 63.8 dB Hybrid RC-PEX, 258 cyc)**: **`34.67 min`** (`-13.8%` vs. v0.5 unmod, **`3.03×` faster** than 16T Commercial Signoff `104.9 min`, **`240/256` exact, `256/256 (100%) ≤ 1 LSB`**, `63.46` vs. `63.78 dB`, `SFDR 76.25` vs. `76.34 dB`, `singular = 0`).
 
-## Phase 4B — `libngspice.so`, `pyngspice-cuda`, `O(1)` `CKTunsetup`, CI & Docker (v1.1.0, Current Release)
+## Phase 4B — `libngspice.so`, `pyngspice-cuda`, `O(1)` `CKTunsetup`, CI & Docker (v1.1.0, Completed)
 - **One-Command `libngspice.so` (`--with-ngshared`) + Zero-Parse Python API (`pyngspice-cuda`)**:
   - Builds both `bin/ngspice` and self-contained `lib/libngspice.so` (`BUILD_CLI=1 BUILD_SHARED=1`, plus `USE_CUDA=0`), with exported `ngspice_cudss_reload_env()`, bidirectional dynamic `set_gpu()` / `set_preset()` switching (`reset=False` zero-parse default), immortal single-init `ngSpice_Init()` trampolines, multi-kwarg `altermod()`, direct zero-file NumPy `float64`/`complex128` vector readback, and automated `bench/test_pyngspice.py` suite.
 - **`O(1)` `CKTdltNNum()` Node Teardown (`cktdltn.c`, `cktsetup.c`)**:
@@ -106,9 +106,18 @@
 - **Zero-GPU GitHub Actions CI & Multi-Stage `Dockerfile`**:
   - Continuous verification of non-CUDA CPU KLU (`USE_CUDA=0`), `--disable-openmp` OSDI warnings, CUDA 12.6 `x86-64-v3` cross-compilation, object-level zero-`zmm` ABI checks, `pyngspice-cuda` wheel install, and Apptainer/Singularity-ready runtime Docker builds.
 
-## Post-1.0 Research Directions (v1.x)
-*Empirical profiling across v0.9–v1.0 falsified several tempting single-GPU ideas on workstation GPUs (`1:64` FP64): moving `BSIM4v5` onto GPU hits an Amdahl ceiling (`12%–13.7%` of SAR runtime, `0%` of OSDI, and slower FP64 throughput than Xeon AVX-512F); `CUDSS_CONFIG_USE_CUDA_GRAPHS` yielded only `1.01×` on dynamic NR loops; and full passive Schur complement destroys sparsity (`lu_nnz` blowup). Post-1.0 work focuses strictly on high-leverage, solver-proven wins:*
+## Phase 4C — Native Automatic GPU/CPU Transient Noise, cuDSS Hybrid Memory & `pre-master-48` Branch (v1.2.0, Current Release)
+- **Native Automatic GPU/CPU Transient Noise (`NGSPICE_CUDSS_TRANNOISE=1`, Zero Netlist Edits)**:
+  - Stateless `Philox4x32-10` FP64 Box–Muller $C^0$ piecewise-linear white noise injected directly in GPU VRAM across all linear PEX resistors (`3.25e-19 V` 1-ULP GPU-vs-CPU parity, cached per `CKTtime`, Nyquist-exact RCR compatible) + rollback-safe stationary 32-pole Ornstein–Uhlenbeck $1/f^{\gamma}$ flicker bank (with guard poles and zero-aliasing step-average bridge) across `BSIM4v5` (`0.000e+00 V` `SIMD8` parity), `BSIM4`, and universal OpenVAF `OSDI` compact models (`BSIM-CMG` 7nm FinFET verified via 3-frequency probe).
+  - Verified on real-chip **53.8k-node SKY130 DSM PEX (`134,942` R + `148,901` C + `3,646` `BSIM4v5`)**: **`16.99 s`/seed** white (`1.61×` vs. noiseless `10.56 s`, `>60×` vs. noiseless CPU KLU) and `27.17 s` white+$1/f$ (`1 MHz–5 GHz`) via zero-parse `pyngspice-cuda` `set_trannoise()`.
+- **cuDSS Hybrid GPU+Host Memory Mode (`NGSPICE_CUDSS_HYBRID_MEM=1`)**:
+  - Spills oversized LU factors cleanly to pinned host RAM across both `.tran` and `.ac`/`.noise` (auto-suppressing incompatible `MULTIBLOCK`/`COLAMD` and clamping VRAM limit to `>= CUDSS_DATA_HYBRID_DEVICE_MEMORY_MIN`; verified on `774k`-nnz SKY130 DSM in `77.6 MB` VRAM with `2.33e-8 V` max diff).
+- **Dedicated `pre-master-48` Branch & Automated Physics CI (`bench/test_trannoise.py`)**:
+  - Full v1.2.0 port to upstream `pre-master-48` (`patches/ngspice-pre-master-48-cuda-cudss.patch`) + dedicated `pre-master-48` branch defaulting to `NGSPICE_VER=pre-master-48`, verified on Ada, Blackwell (`SM 12.0`), non-CUDA CPU KLU, and GitHub Actions CI.
+
+## Post-1.2 Research Directions (v1.x)
+*Empirical profiling across v0.9–v1.2 falsified several tempting single-GPU ideas on workstation GPUs (`1:64` FP64): moving `BSIM4v5` onto GPU hits an Amdahl ceiling (`12%–13.7%` of SAR runtime, `0%` of OSDI, and slower FP64 throughput than Xeon AVX-512F); `CUDSS_CONFIG_USE_CUDA_GRAPHS` yielded only `1.01×` on dynamic NR loops; and full passive Schur complement destroys sparsity (`lu_nnz` blowup). Post-1.2 work focuses strictly on high-leverage, solver-proven wins:*
+- **Per-Timepoint Active-Device Trannoise RHS Caching + OpenMP Parallelism**: Cache `BSIM4v5`/`BSIM4`/`OSDI` active noise injections per `CKTtime` across NR iterations (matching GPU resistor caching) and OpenMP-parallelize the 32-pole OU step loop for near-zero `1/f` overhead on 10k+ MOSFET chips.
 - **OpenVAF / OSDI Wide-SIMD (`AVX-512F` / `AVX2`) Codegen**: Accelerate arbitrary Verilog-A PDKs (`BSIM-CMG`, `PSP`, `HICUM`) on multi-core host CPUs to match `BSIM4v5` SIMD8 efficiency without sacrificing FP64 precision or portability.
-- **Stateless `cuRAND Philox` Transient Noise (`trannoise`) Ensembles**: Offload broadband thermal/flicker noise injection and multi-realization Monte-Carlo `.tran` ensembles across GPU streams.
 - **Higher-Order Passive Model-Order Reduction (2nd-Order / PRIMA / Realizable RLC Reduction)**: Extend setup-time in-memory condensation to inductive/high-frequency RF and PDN meshes while preserving passivity and DC exactness.
 - **`cuDSS` Multi-RHS & Future Factorization Advances**: Track upstream `cuDSS` releases for lower per-call refactor launch overhead on medium-fill (`300k–1M` `lu_nnz`) switched-capacitor PEX topologies.

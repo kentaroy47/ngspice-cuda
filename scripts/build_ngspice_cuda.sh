@@ -135,7 +135,7 @@ rm -rf "ngspice-${NGSPICE_VER}" "build_obj" "build_shared" "cudss_link" "$BUILD_
 
 if [ "$NGSPICE_VER" = "pre-master-48" ]; then
   PATCH_FILE="$REPO_ROOT/patches/ngspice-pre-master-48-cuda-cudss.patch"
-  for tool in git autoconf automake libtoolize; do
+  for tool in git autoconf automake libtoolize bison flex; do
     if ! command -v "$tool" >/dev/null 2>&1; then
       echo "ERROR: $tool is required when NGSPICE_VER=pre-master-48." >&2
       exit 1

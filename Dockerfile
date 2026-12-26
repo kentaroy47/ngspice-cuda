@@ -1,36 +1,37 @@
 # Multi-stage Dockerfile for ngspice-cuda (CLI + libngspice.so + pyngspice-cuda + cuDSS)
 #
 # Build (default portable Volta..Blackwell PTX/SASS + x86-64-v3):
-#   docker build -t ngspice-cuda:1.1.0 .
+#   docker build -t ngspice-cuda:1.2.0 .
 #
 # Build for a specific GPU arch (faster compile, e.g., Ampere=80, Ada=89, Hopper=90):
-#   docker build --build-arg CUDA_ARCH=89 -t ngspice-cuda:1.1.0-sm89 .
+#   docker build --build-arg CUDA_ARCH=89 -t ngspice-cuda:1.2.0-sm89 .
 #
 # Native Blackwell (sm_120) SASS requires CUDA 12.8+ base images (default portable PTX
 # also JIT-compiles automatically on Blackwell):
 #   docker build \
 #     --build-arg CUDA_IMAGE=nvidia/cuda:12.8.1-devel-ubuntu24.04 \
 #     --build-arg CUDA_RUNTIME_IMAGE=nvidia/cuda:12.8.1-runtime-ubuntu24.04 \
-#     --build-arg CUDA_ARCH=120 -t ngspice-cuda:1.1.0-sm120 .
+#     --build-arg CUDA_ARCH=120 -t ngspice-cuda:1.2.0-sm120 .
 #
 # Run on GPU workstation:
-#   docker run --rm --gpus all -v "$PWD:/work" -w /work ngspice-cuda:1.1.0 \
+#   docker run --rm --gpus all -v "$PWD:/work" -w /work ngspice-cuda:1.2.0 \
 #     ngspice -b your_pex_deck.cir
 #
 # Run on HPC clusters (Slurm / LSF via Apptainer / Singularity):
-#   apptainer build ngspice-cuda.sif docker-daemon://ngspice-cuda:1.1.0
+#   apptainer build ngspice-cuda.sif docker-daemon://ngspice-cuda:1.2.0
 #   apptainer exec --nv --cleanenv ngspice-cuda.sif ngspice -b your_pex_deck.cir
 
 ARG CUDA_IMAGE=nvidia/cuda:12.6.3-devel-ubuntu24.04
 FROM ${CUDA_IMAGE} AS builder
 
+ARG NGSPICE_VER=47
 ARG CUDA_ARCH=""
 ARG HOST_ARCH_FLAGS="-march=x86-64-v3"
 ARG JOBS=8
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      gcc g++ make patch curl tar bison flex ca-certificates \
+      gcc g++ make patch curl tar git autoconf automake libtool bison flex ca-certificates \
       python3 python3-pip python3-venv \
     && rm -rf /var/lib/apt/lists/*
 
@@ -45,6 +46,7 @@ COPY python/ python/
 COPY pyproject.toml LICENSE README.md ./
 
 RUN PATH="/opt/cudss_venv/bin:$PATH" \
+    NGSPICE_VER="${NGSPICE_VER}" \
     CUDA_HOME=/usr/local/cuda \
     CUDA_ARCH="${CUDA_ARCH}" \
     HOST_ARCH_FLAGS="${HOST_ARCH_FLAGS}" \
@@ -89,7 +91,8 @@ ENV PATH="/opt/ngspice-cuda/bin:${PATH}" \
 
 # Build-time smoke verification (CPU fallback mode works without GPU during docker build)
 RUN NGSPICE_CUDSS=0 ngspice --version && \
-    MODE=cpu python3 /opt/ngspice-cuda/bench/test_pyngspice.py
+    MODE=cpu python3 /opt/ngspice-cuda/bench/test_pyngspice.py && \
+    MODE=cpu python3 /opt/ngspice-cuda/bench/test_trannoise.py
 
 WORKDIR /work
 CMD ["ngspice", "--version"]

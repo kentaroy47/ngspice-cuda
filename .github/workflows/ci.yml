@@ -2,10 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, pre-master-48]
     tags: ["v*"]
   pull_request:
-    branches: [main]
+    branches: [main, pre-master-48]
 
 jobs:
   cpu-nocuda-and-shared:
@@ -54,6 +54,11 @@ jobs:
         run: |
           NGSPICE_LIB="$GITHUB_WORKSPACE/ci_inst/lib/libngspice.so" \
           MODE=cpu python3 ./bench/test_pyngspice.py
+
+      - name: Run v1.2.0 transient noise physics suite (MODE=cpu)
+        run: |
+          NGSPICE_LIB="$GITHUB_WORKSPACE/ci_inst/lib/libngspice.so" \
+          MODE=cpu python3 ./bench/test_trannoise.py
 
   cuda-cross-compile:
     name: CUDA + cuDSS Cross-Compile (CLI + libngspice.so + wheel, x86-64-v3)
@@ -111,6 +116,7 @@ jobs:
           .venv_ci/bin/pip install --no-cache-dir --no-build-isolation .
           NGSPICE_CUDSS=0 ./install/bin/ngspice --version
           NGSPICE_LIB="$PWD/install/lib/libngspice.so" MODE=cpu .venv_ci/bin/python ./bench/test_pyngspice.py
+          NGSPICE_LIB="$PWD/install/lib/libngspice.so" MODE=cpu .venv_ci/bin/python ./bench/test_trannoise.py
           echo "CUDA CLI + libngspice.so cross-compile & runtime load verification PASSED!"
 
   pre-master-48-and-upstream-prs:

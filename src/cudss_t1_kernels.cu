@@ -1840,4 +1840,160 @@ int cudss_t1_build_complex_affine_batch_gpu(
     return (cudaGetLastError() == cudaSuccess) ? 0 : 1;
 }
 
+/* =========================================================================
+ * v1.2.0: Stateless Philox4x32-10 GPU Transient Noise (Linear PEX Resistors)
+ * Matches src/include/ngspice/trannoise_gpu.h bit-for-bit.
+ * ========================================================================= */
+
+__device__ static __forceinline__ unsigned int tn_mulhilo32_d(
+    unsigned int a, unsigned int b, unsigned int *hi)
+{
+    unsigned long long p = (unsigned long long) a * (unsigned long long) b;
+    *hi = (unsigned int) (p >> 32);
+    return (unsigned int) p;
+}
+
+__device__ static __forceinline__ void tn_gauss_pair_d(
+    unsigned long long pair_idx,
+    unsigned int dev_id,
+    unsigned int sub_id,
+    unsigned long long seed,
+    double *z0,
+    double *z1)
+{
+    unsigned int c0 = (unsigned int) (pair_idx & 0xFFFFFFFFULL);
+    unsigned int c1 = (unsigned int) (pair_idx >> 32);
+    unsigned int c2 = dev_id;
+    unsigned int c3 = sub_id;
+    unsigned int k0 = (unsigned int) (seed & 0xFFFFFFFFULL);
+    unsigned int k1 = (unsigned int) (seed >> 32);
+    const unsigned int M0 = 0xD2511F53U;
+    const unsigned int M1 = 0xCD9E8D57U;
+    const unsigned int W0 = 0x9E3779B9U;
+    const unsigned int W1 = 0xBB67AE85U;
+
+    #pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        unsigned int hi0, hi1;
+        unsigned int lo0 = tn_mulhilo32_d(M0, c0, &hi0);
+        unsigned int lo1 = tn_mulhilo32_d(M1, c2, &hi1);
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += W0;
+        k1 += W1;
+    }
+
+    const double inv2p53     = 1.11022302462515654042e-16;
+    const double inv2p53_2pi = 6.9757369960172638652e-16;
+    unsigned long long bits_u = ((((unsigned long long) c0) << 21) ^ ((unsigned long long) c1 >> 11)) & 0x001FFFFFFFFFFFFFULL;
+    unsigned long long bits_p = ((((unsigned long long) c2) << 21) ^ ((unsigned long long) c3 >> 11)) & 0x001FFFFFFFFFFFFFULL;
+    double u   = ((double) bits_u + 0.5) * inv2p53;
+    double phi = ((double) bits_p + 0.5) * inv2p53_2pi;
+    double rad = sqrt(-2.0 * log(u));
+    double sp, cp;
+    sincos(phi, &sp, &cp);
+    *z0 = rad * cp;
+    *z1 = rad * sp;
+}
+
+__global__ static void k_trannoise_res_eval(
+    int n_res,
+    const int * __restrict__ d_pos,
+    const int * __restrict__ d_neg,
+    const unsigned int * __restrict__ d_id,
+    const double * __restrict__ d_sigma,
+    double * __restrict__ d_b_TN,
+    double t,
+    double tstart,
+    double dt_noise,
+    unsigned long long seed)
+{
+    int idx = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= n_res) return;
+
+    double sig = d_sigma[idx];
+    if (sig == 0.0) return;
+
+    double u = (t - tstart) / dt_noise;
+    unsigned long long m = (unsigned long long) floor(u);
+    double alpha = u - (double) m;
+    double zm = 0.0, zm1 = 0.0;
+    /* Original resistor index d_id[idx] guarantees bit-exact GPU/CPU parity even if a resistor collapses */
+    const unsigned int dev_id = d_id ? d_id[idx] : (unsigned int) idx;
+    const unsigned int sub_id = 0x10000000U;
+
+    if (m == 0ULL) {
+        double za, zb;
+        tn_gauss_pair_d(0ULL, dev_id, sub_id, seed, &za, &zb);
+        zm = 0.0;
+        zm1 = za;
+    } else if ((m & 1ULL) == 1ULL) {
+        tn_gauss_pair_d((m - 1ULL) >> 1, dev_id, sub_id, seed, &zm, &zm1);
+    } else {
+        double d0, d1;
+        tn_gauss_pair_d((m >> 1) - 1ULL, dev_id, sub_id, seed, &d0, &zm);
+        tn_gauss_pair_d(m >> 1, dev_id, sub_id, seed, &zm1, &d1);
+    }
+
+    double i_n = sig * ((1.0 - alpha) * zm + alpha * zm1);
+    int p = d_pos[idx];
+    int q = d_neg[idx];
+    if (p >= 0) atomicAdd(&d_b_TN[p],  i_n);
+    if (q >= 0) atomicAdd(&d_b_TN[q], -i_n);
+}
+
+__global__ static void k_vec_add2_inplace(
+    double * __restrict__ d_dst,
+    const double * __restrict__ d_src1,
+    const double * __restrict__ d_src2,
+    int n)
+{
+    int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) {
+        d_dst[i] += d_src1[i] + d_src2[i];
+    }
+}
+
+int cudss_t1_vec_add2_inplace_gpu(
+    double *d_dst,
+    const double *d_src1,
+    const double *d_src2,
+    int n,
+    cudaStream_t stream)
+{
+    if (n <= 0) return 0;
+    const int block = 256;
+    int grid = (n + block - 1) / block;
+    k_vec_add2_inplace<<<grid, block, 0, stream>>>(d_dst, d_src1, d_src2, n);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 1;
+}
+
+int cudss_t1_trannoise_res_eval_gpu(
+    int n,
+    int n_res,
+    const int *d_pos,
+    const int *d_neg,
+    const unsigned int *d_id,
+    const double *d_sigma,
+    double *d_b_TN,
+    double t,
+    double tstart,
+    double dt_noise,
+    unsigned long long seed,
+    cudaStream_t stream)
+{
+    if (n <= 0) return 0;
+    if (cudaMemsetAsync(d_b_TN, 0, (size_t) n * sizeof(double), stream) != cudaSuccess)
+        return 1;
+    if (n_res <= 0 || t <= tstart || dt_noise <= 0.0)
+        return 0;
+    const int block = 256;
+    int grid = (n_res + block - 1) / block;
+    k_trannoise_res_eval<<<grid, block, 0, stream>>>(
+        n_res, d_pos, d_neg, d_id, d_sigma, d_b_TN, t, tstart, dt_noise, seed);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 1;
+}
+
 } /* extern "C" */

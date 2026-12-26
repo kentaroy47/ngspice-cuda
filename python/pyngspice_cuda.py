@@ -23,7 +23,7 @@ except ImportError:  # pragma: no cover - optional fallback without numpy
     _np = None
 
 __all__ = ["NgspiceError", "NgspiceCudaSession", "find_libngspice"]
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 # Upstream src/sharedspice.c:runc() copies commands into a fixed 1024-byte stack buffer
 # via strncpy(buf, command, 1024) without forcing buf[1023] = '\0'.
@@ -201,6 +201,21 @@ class NgspiceCudaSession:
         self._closed: bool = False
 
         # Configure process environment before ngSpice_Init / first setup
+        # Clear sticky v1.2 transient-noise / hybrid-mem keys from any prior session in this process
+        for _stale in (
+            "NGSPICE_CUDSS_TRANNOISE",
+            "NGSPICE_CUDSS_TRANNOISE_FMAX",
+            "NGSPICE_CUDSS_TRANNOISE_FMIN",
+            "NGSPICE_CUDSS_TRANNOISE_SEED",
+            "NGSPICE_CUDSS_TRANNOISE_SCALE",
+            "NGSPICE_CUDSS_TRANNOISE_TSTART",
+            "NGSPICE_CUDSS_TRANNOISE_DEVICES",
+            "NGSPICE_CUDSS_TRANNOISE_MAXSTEP",
+            "NGSPICE_CUDSS_HYBRID_MEM",
+            "NGSPICE_CUDSS_HYBRID_MEM_LIMIT_MB",
+        ):
+            if not (env and _stale in env):
+                os.environ.pop(_stale, None)
         os.environ["NGSPICE_CUDSS"] = "1" if use_gpu else "0"
         if preset is not None:
             os.environ["NGSPICE_CUDSS_PRESET"] = str(preset)
@@ -518,6 +533,97 @@ class NgspiceCudaSession:
     def set_gpu(self, enabled: bool, *, reset: bool = False) -> None:
         """Enable or disable GPU cuDSS acceleration in-process (zero netlist re-parse)."""
         self.set_env("NGSPICE_CUDSS", "1" if enabled else "0", reset=reset)
+
+    def set_trannoise(
+        self,
+        enabled: bool = True,
+        *,
+        fmax: Optional[Union[float, str]] = None,
+        fmin: Optional[Union[float, str]] = None,
+        seed: Optional[int] = None,
+        scale: Optional[float] = None,
+        tstart: Optional[Union[float, str]] = None,
+        devices: Optional[str] = None,
+        clamp_maxstep: Optional[bool] = None,
+        reset: bool = False,
+    ) -> None:
+        """Configure automatic GPU/CPU transient noise (`NGSPICE_CUDSS_TRANNOISE`) in-process.
+
+        Updates noise parameters cleanly without re-parsing the netlist, enabling
+        zero-parse Monte-Carlo transient noise sweeps across seeds.
+
+        Args:
+            enabled: Enable or disable transient noise injection on subsequent `.tran` runs.
+            fmax: Maximum noise bandwidth in Hz (or SPICE suffix string like '5G');
+                  sets PWL noise sample spacing `dt_n = 1 / (2 * fmax)`.
+            fmin: Optional lower cutoff Hz for 1/f flicker noise (0 = white noise only).
+            seed: 64-bit deterministic RNG seed for independent noise realizations.
+            scale: Noise amplitude scale factor (1.0 = physical, 0.0 = noiseless check).
+            tstart: Start time [s] for noise injection (default 0.0).
+            devices: Comma-separated subset of 'all', 'res', 'mos', 'osdi'.
+            clamp_maxstep: Clamp `CKTmaxStep <= 0.25 / fmax` for Nyquist resolution (default True).
+            reset: Force `reset()` from `mc_deck` (normally unnecessary).
+        """
+        self._require_open()
+        if isinstance(fmax, (int, float)) and fmax <= 0:
+            raise ValueError(f"fmax must be > 0, got {fmax}")
+        if isinstance(fmin, (int, float)) and fmin < 0:
+            raise ValueError(f"fmin must be >= 0, got {fmin}")
+        if (
+            isinstance(fmin, (int, float))
+            and isinstance(fmax, (int, float))
+            and fmin > 0
+            and fmin >= fmax
+        ):
+            raise ValueError(f"fmin ({fmin}) must be strictly less than fmax ({fmax})")
+        if scale is not None and scale < 0:
+            raise ValueError(f"scale must be >= 0, got {scale}")
+        if isinstance(tstart, (int, float)) and tstart < 0:
+            raise ValueError(f"tstart must be >= 0, got {tstart}")
+
+        os.environ["NGSPICE_CUDSS_TRANNOISE"] = "1" if enabled else "0"
+        if fmax is not None:
+            os.environ["NGSPICE_CUDSS_TRANNOISE_FMAX"] = _format_value(fmax)
+        if fmin is not None:
+            os.environ["NGSPICE_CUDSS_TRANNOISE_FMIN"] = _format_value(fmin)
+        if seed is not None:
+            os.environ["NGSPICE_CUDSS_TRANNOISE_SEED"] = str(int(seed))
+        if scale is not None:
+            os.environ["NGSPICE_CUDSS_TRANNOISE_SCALE"] = _format_value(scale)
+        if tstart is not None:
+            os.environ["NGSPICE_CUDSS_TRANNOISE_TSTART"] = _format_value(tstart)
+        if devices is not None:
+            os.environ["NGSPICE_CUDSS_TRANNOISE_DEVICES"] = str(devices)
+        if clamp_maxstep is not None:
+            os.environ["NGSPICE_CUDSS_TRANNOISE_MAXSTEP"] = "1" if clamp_maxstep else "0"
+        self._reload_env()
+        if reset and self._circuit_loaded:
+            self.reset()
+
+    def set_hybrid_mem(
+        self,
+        enabled: bool = True,
+        limit_mb: Optional[int] = None,
+        *,
+        reset: bool = False,
+    ) -> None:
+        """Enable cuDSS Hybrid GPU+Host memory mode (`NGSPICE_CUDSS_HYBRID_MEM`).
+
+        Allows huge PEX matrices whose LU factors exceed GPU VRAM to spill cleanly
+        into pinned host RAM instead of throwing OOM. Pass `limit_mb=None` or `0`
+        to let cuDSS auto-manage device VRAM usage.
+        """
+        self._require_open()
+        if limit_mb is not None and int(limit_mb) < 0:
+            raise ValueError(f"limit_mb must be >= 0, got {limit_mb}")
+        os.environ["NGSPICE_CUDSS_HYBRID_MEM"] = "1" if enabled else "0"
+        if not enabled or limit_mb is None or int(limit_mb) <= 0:
+            os.environ.pop("NGSPICE_CUDSS_HYBRID_MEM_LIMIT_MB", None)
+        else:
+            os.environ["NGSPICE_CUDSS_HYBRID_MEM_LIMIT_MB"] = str(int(limit_mb))
+        self._reload_env()
+        if reset and self._circuit_loaded:
+            self.reset()
 
     def _run_analysis(self, command: str) -> float:
         self._require_circuit(command)

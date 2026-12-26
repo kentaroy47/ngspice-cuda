@@ -89,6 +89,27 @@ extern int cudss_t1_vec_add_inplace_gpu(
     int n,
     cudaStream_t stream);
 
+extern int cudss_t1_vec_add2_inplace_gpu(
+    double *d_dst,
+    const double *d_src1,
+    const double *d_src2,
+    int n,
+    cudaStream_t stream);
+
+extern int cudss_t1_trannoise_res_eval_gpu(
+    int n,
+    int n_res,
+    const int *d_pos,
+    const int *d_neg,
+    const unsigned int *d_id,
+    const double *d_sigma,
+    double *d_b_TN,
+    double t,
+    double tstart,
+    double dt_noise,
+    unsigned long long seed,
+    cudaStream_t stream);
+
 extern int cudss_t1_cap_commit_step_gpu(
     const int *d_Ap,
     const int *d_Ai,
@@ -390,6 +411,21 @@ typedef struct sCudssKluCtx {
     long long n_gpucap_rhs;
     long long n_gpucap_commit;
     long long n_gpucap_trunc;
+
+    /* v1.2.0: GPU Stateless Philox4x32-10 Transient Noise (Linear PEX Resistors) */
+    int tn_ready;
+    int n_tn_res;
+    int *d_tn_r_pos;        /* matrix 0-based index (-1 for ground) [n_tn_res] */
+    int *d_tn_r_neg;        /* matrix 0-based index (-1 for ground) [n_tn_res] */
+    unsigned int *d_tn_r_id;/* original CPU resistor index [n_tn_res] for bit-exact stream parity */
+    double *d_tn_r_sigma;   /* scale * sqrt(4*kB*T*G*fmax) [n_tn_res] */
+    double *d_b_TN;         /* device cached nodal noise RHS [n] for current CKTtime */
+    int tn_cache_valid;
+    double tn_last_time;
+    double tn_last_tstart;
+    double tn_last_dt;
+    unsigned long long tn_last_seed;
+    long long n_tn_evals;
 
     /* Tier-1 (T1-3) Fused Async Factor+Solve state */
     int t1_async_fused;
@@ -747,10 +783,24 @@ static void cudss_klu_free_l2w_buffers(CudssKluCtx *ctx)
     ctx->l2w_precomp_valid = 0;
 }
 
+static void cudss_klu_free_trannoise_buffers(CudssKluCtx *ctx)
+{
+    if (!ctx) return;
+    if (ctx->d_tn_r_pos)   { cudaFree(ctx->d_tn_r_pos);   ctx->d_tn_r_pos = NULL; }
+    if (ctx->d_tn_r_neg)   { cudaFree(ctx->d_tn_r_neg);   ctx->d_tn_r_neg = NULL; }
+    if (ctx->d_tn_r_id)    { cudaFree(ctx->d_tn_r_id);    ctx->d_tn_r_id = NULL; }
+    if (ctx->d_tn_r_sigma) { cudaFree(ctx->d_tn_r_sigma); ctx->d_tn_r_sigma = NULL; }
+    if (ctx->d_b_TN)       { cudaFree(ctx->d_b_TN);       ctx->d_b_TN = NULL; }
+    ctx->tn_ready = 0;
+    ctx->n_tn_res = 0;
+    ctx->tn_cache_valid = 0;
+}
+
 static void cudss_klu_free_t1_buffers(CudssKluCtx *ctx)
 {
     if (!ctx) return;
     cudss_klu_free_gpucap_buffers(ctx);
+    cudss_klu_free_trannoise_buffers(ctx);
     cudss_klu_free_mos_gather(ctx);
     cudss_klu_free_gmres_buffers(ctx);
     cudss_klu_free_l2w_buffers(ctx);
@@ -997,6 +1047,11 @@ static void cudss_klu_destroy(KLUmatrix *km)
                     cudss_gmres_est_ratio(ctx));
         }
     }
+    if (ctx->n_tn_evals > 0 && ctx->verbose) {
+        fprintf(stderr,
+                "[ngspice-cuDSS Trannoise] GPU PEX resistors=%d, timepoint_evals=%lld\n",
+                ctx->n_tn_res, ctx->n_tn_evals);
+    }
     if (ctx->profile_gpu && ctx->prof_iters > 0) {
         double n_it = (double) ctx->prof_iters;
         double tot_ms = ctx->prof_asm_ms + ctx->prof_refac_ms + ctx->prof_b_ms + ctx->prof_solve_ms + ctx->prof_d2h_ms;
@@ -1214,6 +1269,24 @@ static int cudss_klu_analyze(KLUmatrix *km)
     if (hyb_exec > 0) {
         cudssConfigSet(ctx->config, CUDSS_CONFIG_HYBRID_EXECUTE_MODE, &hyb_exec, sizeof(hyb_exec));
     }
+    int hyb_mem = cudss_env_int("NGSPICE_CUDSS_HYBRID_MEM", 0);
+    long long hyb_mb = (long long) cudss_env_int("NGSPICE_CUDSS_HYBRID_MEM_LIMIT_MB", 0);
+    if (hyb_mem > 0) {
+        int hyb_mode = 1;
+        /* cuDSS 1.0 Hybrid Memory Mode requires compatible reordering (DEFAULT/AMD/ND, not COLAMD/BTF_COLAMD) */
+        if (ctx->reord_alg == CUDSS_REORDERING_ALG_COLAMD ||
+            ctx->reord_alg == CUDSS_REORDERING_ALG_BTF_COLAMD) {
+            ctx->reord_alg = CUDSS_REORDERING_ALG_DEFAULT;
+            cudssConfigSet(ctx->config, CUDSS_CONFIG_REORDERING_ALG, &ctx->reord_alg, sizeof(ctx->reord_alg));
+            if (verbose)
+                fprintf(stderr, "[ngspice-cuDSS] Hybrid memory mode: overriding COLAMD reordering -> DEFAULT.\n");
+        }
+        if (cudssConfigSet(ctx->config, CUDSS_CONFIG_HYBRID_MEMORY_MODE, &hyb_mode, sizeof(hyb_mode)) != CUDSS_STATUS_SUCCESS) {
+            if (verbose)
+                fprintf(stderr, "[ngspice-cuDSS] Warning: CUDSS_CONFIG_HYBRID_MEMORY_MODE rejected by cuDSS.\n");
+            hyb_mem = 0;
+        }
+    }
     int host_nt = cudss_env_int("NGSPICE_CUDSS_HOST_NTHREADS", 0);
     if (host_nt > 0) {
         cudssConfigSet(ctx->config, CUDSS_CONFIG_HOST_NTHREADS, &host_nt, sizeof(host_nt));
@@ -1221,9 +1294,15 @@ static int cudss_klu_analyze(KLUmatrix *km)
     int fac_alg_env = cudss_env_int("NGSPICE_CUDSS_FAC_ALG", -1);
     ctx->fac_alg_user = fac_alg_env;
     /* MULTIBLOCK cuts refactor time by ~3-13% on medium/high-fill PEX (nz >= 180k) with PIVOT_NONE,
-     * while smaller sparse matrices (nz < 180k) stay faster on cuDSS DEFAULT factorization. */
+     * while smaller sparse matrices (nz < 180k) stay faster on cuDSS DEFAULT factorization.
+     * Note: cuDSS 1.0 forbids HYBRID_MEMORY_MODE + MULTIBLOCK, so suppress MULTIBLOCK when hyb_mem > 0. */
     int fac_alg_sel = (fac_alg_env >= 0) ? fac_alg_env
-                                         : ((ctx->pivot_type == 1 && ctx->nz >= 180000) ? (int) CUDSS_FACTORIZATION_ALG_MULTIBLOCK : -1);
+                                         : ((hyb_mem <= 0 && ctx->pivot_type == 1 && ctx->nz >= 180000) ? (int) CUDSS_FACTORIZATION_ALG_MULTIBLOCK : -1);
+    if (hyb_mem > 0 && fac_alg_sel == (int) CUDSS_FACTORIZATION_ALG_MULTIBLOCK) {
+        if (verbose)
+            fprintf(stderr, "[ngspice-cuDSS] Hybrid memory mode: overriding MULTIBLOCK factorization -> DEFAULT.\n");
+        fac_alg_sel = -1;
+    }
     if (fac_alg_sel >= 0) {
         cudssFactorizationAlg_t falg = (cudssFactorizationAlg_t) fac_alg_sel;
         cudssConfigSet(ctx->config, CUDSS_CONFIG_FACTORIZATION_ALG, &falg, sizeof(falg));
@@ -1312,6 +1391,27 @@ static int cudss_klu_analyze(KLUmatrix *km)
 
     size_t sw = 0;
     cudssDataGet(g_cudss_handle, ctx->data, CUDSS_DATA_LU_NNZ, &ctx->lu_nnz, sizeof(ctx->lu_nnz), &sw);
+    /* Set CUDSS_CONFIG_HYBRID_DEVICE_MEMORY_LIMIT AFTER ANALYSIS so we can clamp to >= min_dev_bytes */
+    int64_t min_dev_bytes = 0;
+    if (hyb_mem > 0) {
+        size_t sw_hm = 0;
+        cudssDataGet(g_cudss_handle, ctx->data, CUDSS_DATA_HYBRID_DEVICE_MEMORY_MIN,
+                     &min_dev_bytes, sizeof(min_dev_bytes), &sw_hm);
+        if (hyb_mb > 0) {
+            int64_t hyb_bytes = (int64_t) hyb_mb * 1024LL * 1024LL;
+            if (min_dev_bytes > 0 && hyb_bytes < min_dev_bytes) {
+                if (verbose) {
+                    fprintf(stderr,
+                            "[ngspice-cuDSS] Hybrid VRAM limit %.1f MB < required min %.1f MB; clamping to %.1f MB.\n",
+                            (double) hyb_bytes / (1024.0 * 1024.0),
+                            (double) min_dev_bytes / (1024.0 * 1024.0),
+                            (double) min_dev_bytes / (1024.0 * 1024.0));
+                }
+                hyb_bytes = min_dev_bytes;
+            }
+            cudssConfigSet(ctx->config, CUDSS_CONFIG_HYBRID_DEVICE_MEMORY_LIMIT, &hyb_bytes, sizeof(hyb_bytes));
+        }
+    }
     ctx->enabled = 1;
     ctx->analyzed = 1;
     ctx->has_factored = 0;
@@ -1328,6 +1428,11 @@ static int cudss_klu_analyze(KLUmatrix *km)
                 (int) ctx->reord_alg, ctx->ir_steps,
                 ctx->reg_Ax != NULL, ctx->reg_Interm != NULL, ctx->t1_async_fused,
                 ctx->chord_mode, ctx->gmres_en, ctx->l2w_en, ctx->pivot_type);
+        if (hyb_mem > 0) {
+            fprintf(stderr,
+                    "[ngspice-cuDSS] Hybrid memory mode ON (min device VRAM = %.1f MB)\n",
+                    (double) min_dev_bytes / (1024.0 * 1024.0));
+        }
     }
     return 0;
 }
@@ -1859,6 +1964,116 @@ static void cudss_klu_t1_gpucap_sync_to_host_impl(KLUmatrix *km, double * const 
         }
     }
     free(tmp_cap);
+}
+
+static int cudss_klu_t1_trannoise_res_setup_impl(
+    KLUmatrix *km, int n_res, const int *pos_old, const int *neg_old, const double *sigma)
+{
+    if (!km || !km->CUDSSctx) return -1;
+    CudssKluCtx *ctx = (CudssKluCtx *) km->CUDSSctx;
+    cudss_klu_free_trannoise_buffers(ctx);
+    if (n_res <= 0 || !pos_old || !neg_old || !sigma) return 0;
+
+    int *h_pos = (int *) malloc((size_t) n_res * sizeof(int));
+    int *h_neg = (int *) malloc((size_t) n_res * sizeof(int));
+    unsigned int *h_id = (unsigned int *) malloc((size_t) n_res * sizeof(unsigned int));
+    double *h_sig = (double *) malloc((size_t) n_res * sizeof(double));
+    if (!h_pos || !h_neg || !h_id || !h_sig) {
+        free(h_pos); free(h_neg); free(h_id); free(h_sig);
+        return -1;
+    }
+
+    int *old2new = NULL;
+    int max_old = ctx->n;
+    const int ident = km->CUDSS_t1_ident_map;
+    if (!ident && km->KLUmatrixNodeCollapsingNewToOld) {
+        for (int i = 0; i < ctx->n; ++i) {
+            int old_nd = (int) km->KLUmatrixNodeCollapsingNewToOld[i + 1];
+            if (old_nd > max_old) max_old = old_nd;
+        }
+        old2new = (int *) calloc((size_t) (max_old + 1), sizeof(int));
+        if (!old2new) {
+            free(h_pos); free(h_neg); free(h_id); free(h_sig);
+            return -1;
+        }
+        for (int i = 0; i < ctx->n; ++i) {
+            int old_nd = (int) km->KLUmatrixNodeCollapsingNewToOld[i + 1];
+            if (old_nd > 0 && old_nd <= max_old) {
+                old2new[old_nd] = i + 1;
+            }
+        }
+    }
+
+    int kept = 0;
+    for (int k = 0; k < n_res; ++k) {
+        double s = sigma[k];
+        if (s <= 0.0) continue;
+        int po = pos_old[k];
+        int no = neg_old[k];
+        int pm = ident ? (po - 1) : ((old2new && po > 0 && po <= max_old) ? (old2new[po] - 1) : (po - 1));
+        int nm = ident ? (no - 1) : ((old2new && no > 0 && no <= max_old) ? (old2new[no] - 1) : (no - 1));
+        if (pm < 0 || pm >= ctx->n) pm = -1;
+        if (nm < 0 || nm >= ctx->n) nm = -1;
+        if (pm == nm) continue;
+        h_pos[kept] = pm;
+        h_neg[kept] = nm;
+        h_id[kept]  = (unsigned int) k;
+        h_sig[kept] = s;
+        kept++;
+    }
+    free(old2new);
+
+    if (kept <= 0) {
+        free(h_pos); free(h_neg); free(h_id); free(h_sig);
+        return 0;
+    }
+
+    if (cudaMalloc((void **) &ctx->d_tn_r_pos,   (size_t) kept * sizeof(int)) != cudaSuccess ||
+        cudaMalloc((void **) &ctx->d_tn_r_neg,   (size_t) kept * sizeof(int)) != cudaSuccess ||
+        cudaMalloc((void **) &ctx->d_tn_r_id,    (size_t) kept * sizeof(unsigned int)) != cudaSuccess ||
+        cudaMalloc((void **) &ctx->d_tn_r_sigma, (size_t) kept * sizeof(double)) != cudaSuccess ||
+        cudaMalloc((void **) &ctx->d_b_TN,       (size_t) ctx->n * sizeof(double)) != cudaSuccess) {
+        cudss_klu_free_trannoise_buffers(ctx);
+        free(h_pos); free(h_neg); free(h_id); free(h_sig);
+        return -1;
+    }
+
+    cudaMemcpyAsync(ctx->d_tn_r_pos,   h_pos, (size_t) kept * sizeof(int),          cudaMemcpyHostToDevice, g_cudss_stream);
+    cudaMemcpyAsync(ctx->d_tn_r_neg,   h_neg, (size_t) kept * sizeof(int),          cudaMemcpyHostToDevice, g_cudss_stream);
+    cudaMemcpyAsync(ctx->d_tn_r_id,    h_id,  (size_t) kept * sizeof(unsigned int), cudaMemcpyHostToDevice, g_cudss_stream);
+    cudaMemcpyAsync(ctx->d_tn_r_sigma, h_sig, (size_t) kept * sizeof(double),       cudaMemcpyHostToDevice, g_cudss_stream);
+    cudaStreamSynchronize(g_cudss_stream);
+    free(h_pos); free(h_neg); free(h_id); free(h_sig);
+
+    ctx->n_tn_res = kept;
+    ctx->tn_ready = 1;
+    ctx->tn_cache_valid = 0;
+    return 0;
+}
+
+static void cudss_klu_t1_trannoise_res_eval_impl(
+    KLUmatrix *km, double t, double tstart, double dt_noise, unsigned long long seed)
+{
+    if (!km || !km->CUDSSctx) return;
+    CudssKluCtx *ctx = (CudssKluCtx *) km->CUDSSctx;
+    if (!ctx->tn_ready || ctx->n_tn_res <= 0 || !ctx->d_b_TN) return;
+    if (ctx->tn_cache_valid &&
+        ctx->tn_last_time == t &&
+        ctx->tn_last_tstart == tstart &&
+        ctx->tn_last_dt == dt_noise &&
+        ctx->tn_last_seed == seed) {
+        return; /* Already evaluated in VRAM for this exact timepoint across NR iterations! */
+    }
+    if (cudss_t1_trannoise_res_eval_gpu(
+            ctx->n, ctx->n_tn_res, ctx->d_tn_r_pos, ctx->d_tn_r_neg, ctx->d_tn_r_id, ctx->d_tn_r_sigma,
+            ctx->d_b_TN, t, tstart, dt_noise, seed, g_cudss_stream) == 0) {
+        ctx->tn_cache_valid = 1;
+        ctx->tn_last_time   = t;
+        ctx->tn_last_tstart = tstart;
+        ctx->tn_last_dt     = dt_noise;
+        ctx->tn_last_seed   = seed;
+        ctx->n_tn_evals++;
+    }
 }
 
 static void cudss_klu_t1_gpucap_compute_rhs_impl(KLUmatrix *km, int is_gear, int order, const double *ag)
@@ -3027,16 +3242,25 @@ static int cudss_klu_solve_ex(KLUmatrix *km, double *host_vec)
     ctx->l2w_pending_knew     = 0;
     ctx->l2w_pending_bucket   = -1;
     int chord_did_corr = 0;
-    const double *d_b_C_ptr = (km->CUDSS_t1_gpucap_add_rhs && ctx->gpucap_ready) ? ctx->d_b_C : NULL;
+    const double *d_b_C_ptr  = (km->CUDSS_t1_gpucap_add_rhs && ctx->gpucap_ready) ? ctx->d_b_C : NULL;
+    const double *d_b_TN_ptr = (km->CUDSS_t1_tn_add_rhs && ctx->tn_ready && ctx->tn_cache_valid) ? ctx->d_b_TN : NULL;
 
-    if (d_b_C_ptr != NULL) {
+    if (d_b_C_ptr != NULL && d_b_TN_ptr != NULL) {
+        if (cudss_t1_vec_add2_inplace_gpu(ctx->d_b, d_b_C_ptr, d_b_TN_ptr, ctx->n, g_cudss_stream) != 0) {
+            goto solve_early_err;
+        }
+    } else if (d_b_C_ptr != NULL) {
         if (cudss_t1_vec_add_inplace_gpu(ctx->d_b, d_b_C_ptr, ctx->n, g_cudss_stream) != 0) {
             goto solve_early_err;
         }
-        if (b_copy) {
-            cudaMemcpyAsync(b_copy, ctx->d_b, (size_t) ctx->n * sizeof(double),
-                            cudaMemcpyDeviceToHost, g_cudss_stream);
+    } else if (d_b_TN_ptr != NULL) {
+        if (cudss_t1_vec_add_inplace_gpu(ctx->d_b, d_b_TN_ptr, ctx->n, g_cudss_stream) != 0) {
+            goto solve_early_err;
         }
+    }
+    if ((d_b_C_ptr != NULL || d_b_TN_ptr != NULL) && b_copy) {
+        cudaMemcpyAsync(b_copy, ctx->d_b, (size_t) ctx->n * sizeof(double),
+                        cudaMemcpyDeviceToHost, g_cudss_stream);
     }
 
     const int use_gmres = (ctx->gmres_en > 0 && ctx->gmres_ready && was_chord && ctx->chord_ready &&
@@ -4106,6 +4330,8 @@ static int cudss_klu_complex_batch_solve_impl(
         if (cudssConfigCreate(&cfg) != CUDSS_STATUS_SUCCESS) goto cleanup_attempt;
         if (cudssDataCreate(g_cudss_handle, &data) != CUDSS_STATUS_SUCCESS) goto cleanup_attempt;
 
+        int ac_hyb_mem = cudss_env_int("NGSPICE_CUDSS_HYBRID_MEM", 0);
+        long long ac_hyb_mb = (long long) cudss_env_int("NGSPICE_CUDSS_HYBRID_MEM_LIMIT_MB", 0);
         {
             cudssReorderingAlg_t alg = CUDSS_REORDERING_ALG_DEFAULT;
             const char *alg_env = getenv("NGSPICE_CUDSS_ALG");
@@ -4115,7 +4341,16 @@ static int cudss_klu_complex_batch_solve_impl(
                 else if (strcmp(alg_env, "btf") == 0 || strcmp(alg_env, "BTF") == 0) alg = CUDSS_REORDERING_ALG_BTF_COLAMD;
                 else if (strcmp(alg_env, "colamd") == 0 || strcmp(alg_env, "COLAMD") == 0) alg = CUDSS_REORDERING_ALG_COLAMD;
             }
+            if (ac_hyb_mem > 0 && (alg == CUDSS_REORDERING_ALG_COLAMD || alg == CUDSS_REORDERING_ALG_BTF_COLAMD)) {
+                alg = CUDSS_REORDERING_ALG_DEFAULT;
+            }
             cudssConfigSet(cfg, CUDSS_CONFIG_REORDERING_ALG, &alg, sizeof(alg));
+            if (ac_hyb_mem > 0) {
+                int hm_on = 1;
+                if (cudssConfigSet(cfg, CUDSS_CONFIG_HYBRID_MEMORY_MODE, &hm_on, sizeof(hm_on)) != CUDSS_STATUS_SUCCESS) {
+                    ac_hyb_mem = 0;
+                }
+            }
 
             /* Do NOT clamp low-frequency capacitive pivots to 1e-15 by default in .ac/.noise
              * (opt-in via NGSPICE_CUDSS_AC_STATIC_EPS=1 only). */
@@ -4219,6 +4454,14 @@ static int cudss_klu_complex_batch_solve_impl(
                 size_t sw = 0;
                 cudssDataGet(g_cudss_handle, data, CUDSS_DATA_LU_NNZ, &lu_nnz, sizeof(lu_nnz), &sw);
                 if (lu_nnz > 0) km->CUDSSluNnz = (long long) lu_nnz;
+                if (ac_hyb_mem > 0 && ac_hyb_mb > 0) {
+                    int64_t min_b = 0;
+                    size_t sw_b = 0;
+                    cudssDataGet(g_cudss_handle, data, CUDSS_DATA_HYBRID_DEVICE_MEMORY_MIN, &min_b, sizeof(min_b), &sw_b);
+                    int64_t lim_b = (int64_t) ac_hyb_mb * 1024LL * 1024LL;
+                    if (min_b > 0 && lim_b < min_b) lim_b = min_b;
+                    cudssConfigSet(cfg, CUDSS_CONFIG_HYBRID_DEVICE_MEMORY_LIMIT, &lim_b, sizeof(lim_b));
+                }
             }
 
             int used_refac = (c > 0 && cudss_env_int("NGSPICE_CUDSS_AC_REFAC", 1)) ? 1 : 0;

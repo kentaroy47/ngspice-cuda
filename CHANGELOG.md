@@ -2,6 +2,27 @@
 
 All notable changes to `ngspice-cuda` are documented in this file.
 
+## [1.2.0] — 2026-12-27 (Native Automatic GPU/CPU Transient Noise + cuDSS Hybrid Memory + `pre-master-48` Branch)
+
+### Added & Improved
+- **Native Automatic GPU/CPU Transient Noise (`NGSPICE_CUDSS_TRANNOISE=1`, `trannoise_gpu.h`, `cudss_t1_kernels.cu`, `cudss_klu_hook.h`, `resload.c`, `ressetup.c`, `b4v5_simd8.cpp`, `b4v5ld.c`, `b4ld.c`, `osdiload.c`, `cktload.c`, `cktsetup.c`, `dctran.c`)**:
+  - Zero-netlist-edit broadband thermal and $1/f^{\gamma}$ flicker noise injection across **all linear PEX resistors**, **`BSIM4v5` / `BSIM4` MOSFETs**, and **all OpenVAF OSDI compact models** (`BSIM-CMG`, `PSP103`, `HICUM/L2`, etc.).
+  - **Stateless `Philox4x32-10` FP64 Box–Muller $C^0$ PWL White Noise**: Evaluates continuous piecewise-linear noise ($i(t) = \sigma[(1-\alpha)Z_m + \alpha Z_{m+1}]$, $\sigma = \text{scale}\sqrt{S_I f_{\max}}$, exact one-sided low-frequency PSD $S_I$) directly in GPU VRAM (`k_trannoise_res_eval`, cached per `CKTtime` across NR iterations, fused with `d_b_C` via `k_vec_add2_inplace`) with bit-identical (`3.25e-19 V`, 1-ULP FP64) CPU KLU parity and automatic CPU fallback on GPU allocation failure. Preserves original resistor IDs across collapsed nodes and respects `noisy=0`, `tstart`, `scale`, and Nyquist-exact passive RCR condensation (`ressetup.c` protects `noisy=0`, custom `temp`/`dtemp`, and `kf != 0` resistors).
+  - **Rollback-Safe Stationary Multi-Pole Ornstein–Uhlenbeck $1/f^{\gamma}$ Bank (`fmin > 0`)**: Initializes $u_k(0) \stackrel{\text{i.i.d.}}{\sim} \mathcal{N}(0, 1)$ for strictly stationary variance at all $t \ge 0$ (preserving low-frequency baseline wander and inter-seed offset) with smooth $C^0$ first-step ramp, 2 poles/decade + 2 guard poles (`TN_OU_MAX_POLES = 32`, covering up to 14 decades with `< 0.2 dB` edge flatness), exact conditional step-average bridge for under-resolved poles ($\omega_k \Delta t > 0.5$) eliminating low-frequency aliasing when `MAXSTEP=0`, Itô-frozen operating points on `CKTaccept()`, and per-`CKTcircuit` lifecycle state preserving OU history across mid-transient `stop -> alter -> resume`.
+  - **Active Device `.noise` Parity**: Covers `BSIM4v5` & `BSIM4` (`tnoiMod=0/1/2`, `fnoiMod=0/1`, `rdsMod`, `rgateMod=1/2/3`, `rbodyMod`, gate shot `igs`/`igd`/`igb`, exact `b4v5_simd8.cpp` `qinv`/`nstar`/`AbovVgst2Vtm`/pre-`keta` `Abulk` writeback with `0.000e+00 V` `SIMD8=1` vs. `SIMD8=0` parity) and universal `OSDI` via 3-frequency `(f_lo, f_mid, f_hi)` `descr->load_noise()` probing (immune to $f^2$ induced-gate noise blowup, auto-extracting per-source flicker exponent $\hat{\gamma}$, with dynamic cache slots and collision-free 32-bit `GENmodType`-keyed Philox domains).
+  - **Smart Auto-`fmax`**: Derives `fmax = 0.25 / CKTmaxStep` automatically when `NGSPICE_CUDSS_TRANNOISE_FMAX` is unset, preventing low-frequency baseband/audio decks from stalling at 25 ps steps (`1 ms` audio RC completes in `0.001 s`).
+  - **Verified Physics & Full-Chip Performance (`bench/test_trannoise.py`)**:
+    - Analytical $kT/C$ RC: `60.03 µV` vs. `64.37 µV` theory (`6.8%`), exact `0.000e+00 V` seed reproducibility, `3.25e-19 V` GPU-vs-CPU parity.
+    - Active `BSIM4v5` / `BSIM4`: thermal `4.0%–5.2%` vs. `.noise`, white+$1/f$ `2.48%–6.47%`, `fnoiMod=1` `SIMD8` parity `0.000e+00 V`.
+    - Universal OSDI (`BSIM-CMG 107.0` 7nm FinFET): `135.4 µV` vs. `150.9 µV` `.noise` (`10.2%`).
+    - Real-chip **53.8k-node SKY130 15-Level DSM PEX (`134,942` PEX R + `148,901` C + `3,646` `BSIM4v5`, 10 ns, `tmax=20 ps`)** on 1× Ada (`moderate`): **`16.99 s`/seed** white (`1.61×` vs. noiseless `10.56 s`, `>60×` vs. noiseless CPU KLU, `int1_rms = 35.1–39.0 µV`, `singular = 0`) and **`27.17 s`** white+$1/f$ (`1 MHz–5 GHz`).
+- **cuDSS Hybrid GPU+Host Memory Mode (`NGSPICE_CUDSS_HYBRID_MEM=1`, `NGSPICE_CUDSS_HYBRID_MEM_LIMIT_MB`, `cudss_klu_hook.h`)**:
+  - Enables `CUDSS_CONFIG_HYBRID_MEMORY_MODE` for both `.tran` and `.ac`/`.noise` complex batch solves, automatically suppressing incompatible `MULTIBLOCK` / `COLAMD` modes and clamping `CUDSS_CONFIG_HYBRID_DEVICE_MEMORY_LIMIT` post-`ANALYSIS` to `>= CUDSS_DATA_HYBRID_DEVICE_MEMORY_MIN` so huge PEX matrices spill cleanly to pinned host RAM instead of OOM.
+  - Verified on 53.8k-node (`nz=774k`) SKY130 DSM PEX under `moderate` preset (`limit=64 MB` auto-clamped to `77.6 MB` min VRAM): **`max_diff = 2.33e-8 V`** vs. full VRAM.
+- **`pyngspice-cuda` v1.2.0 & Dedicated `pre-master-48` Branch**:
+  - Added `sim.set_trannoise(...)` and `sim.set_hybrid_mem(...)` with strict argument validation and per-session `os.environ` isolation (`pyngspice_cuda.py`).
+  - Ported all v1.2.0 features to `patches/ngspice-pre-master-48-cuda-cudss.patch` and published a dedicated `pre-master-48` Git branch defaulting to `NGSPICE_VER=pre-master-48`, verified across Ada, Blackwell (`SM 12.0`), non-CUDA CPU KLU, and GitHub Actions CI.
+
 ## [1.1.0] — 2026-12-26 (`libngspice.so` + `pyngspice-cuda` + O(1) `CKTunsetup` + CI + Docker)
 
 ### Added & Improved

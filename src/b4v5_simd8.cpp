@@ -1269,14 +1269,16 @@ static int eval_chunk_simd8_tpl(B4v5Simd8Chunk * __restrict__ c, CKTcircuit *ckt
     /* 7. Calculate n */
     v8d coxe = v8d::load(c->coxe);
     v8d toxe = v8d::load(c->toxe);
-    v8d n, dn_dVb, dn_dVd;
+    v8d n, dn_dVb, dn_dVd, nstar_v;
     {
         v8d tmp1 = v8d(EPSSI) / Xdep;
+        v8d cit_v = v8d::load(c->cit);
+        nstar_v = (Vtm / v8d(Charge_q)) * (coxe + tmp1 + cit_v);
         v8d tmp2 = v8d::load(c->nfactor) * tmp1;
         v8d cdscb = v8d::load(c->cdscb);
         v8d cdscd = v8d::load(c->cdscd);
         v8d tmp3 = v8d::load(c->cdsc) + cdscb * Vbseff + cdscd * Vds;
-        v8d tmp4 = (tmp2 + tmp3 * Theta0 + v8d::load(c->cit)) / coxe;
+        v8d tmp4 = (tmp2 + tmp3 * Theta0 + cit_v) / coxe;
         __mmask8 m_ge = (tmp4 >= v8d(-0.5));
         v8d T0 = v8d(1.0) / v8_sel(m_ge, v8d(1.0), v8d(3.0) + v8d(8.0) * tmp4);
         n = v8_sel(m_ge, v8d(1.0) + tmp4, (v8d(1.0) + v8d(3.0) * tmp4) * T0);
@@ -1410,7 +1412,7 @@ static int eval_chunk_simd8_tpl(B4v5Simd8Chunk * __restrict__ c, CKTcircuit *ckt
     }
 
     /* 12. Abulk */
-    v8d Abulk0, dAbulk0_dVb, Abulk, dAbulk_dVg, dAbulk_dVb;
+    v8d Abulk0, dAbulk0_dVb, Abulk, dAbulk_dVg, dAbulk_dVb, Abulk_pre_keta;
     {
         v8d T9 = v8d(0.5) * k1ox * Lpe_Vb / sqrtPhis;
         v8d T1 = T9 + k2ox - k3b * Vth_NarrowW;
@@ -1444,6 +1446,8 @@ static int eval_chunk_simd8_tpl(B4v5Simd8Chunk * __restrict__ c, CKTcircuit *ckt
             dAbulk_dVb = v8_sel(m1, dAbulk_dVb * s10, dAbulk_dVb);
             dAbulk_dVg = v8_sel(m1, dAbulk_dVg * s10, dAbulk_dVg);
         }
+        /* Match scalar b4v5ld.c:1909 which saves here->BSIM4v5Abulk BEFORE keta scaling */
+        Abulk_pre_keta = Abulk;
         v8d keta = v8d::load(c->keta);
         v8d T2k = keta * Vbseff;
         __mmask8 mk = (T2k >= v8d(-0.9));
@@ -1629,6 +1633,7 @@ static int eval_chunk_simd8_tpl(B4v5Simd8Chunk * __restrict__ c, CKTcircuit *ckt
     v8d toxp = v8d::load(c->toxp);
     v8d coxp = v8d::load(c->coxp);
     v8d Idl, dIdl_dVg, dIdl_dVd, dIdl_dVb;
+    v8d Coxeff_iv(0.0);
     {
         v8d tmp2 = v8d(2.0e8) * toxp;
         v8d dT0_g = v8d(1.0) / tmp2;
@@ -1639,6 +1644,7 @@ static int eval_chunk_simd8_tpl(B4v5Simd8Chunk * __restrict__ c, CKTcircuit *ckt
         v8d Tcen = v8d(1.9e-9) / T1;
         v8d dTcen_g = -Tcen * T2 * dT0_g / T1;
         v8d Coxeff = v8d(EPSSI) * coxp / (v8d(EPSSI) + coxp * Tcen);
+        Coxeff_iv = Coxeff;
         v8d dCoxeff_g = -Coxeff * Coxeff * dTcen_g / v8d(EPSSI);
         v8d CoxeffWovL = Coxeff * Weff / Leff;
         v8d beta = ueff * CoxeffWovL;
@@ -2621,6 +2627,24 @@ static int eval_chunk_simd8_tpl(B4v5Simd8Chunk * __restrict__ c, CKTcircuit *ckt
         Igb.store(a_Igb); gIgbg.store(a_gIgbg); gIgbd.store(a_gIgbd); gIgbs.store(a_gIgbs); gIgbb.store(a_gIgbb);
     }
 
+    const int tn_on = ngspice_trannoise_enabled();
+    alignas(64) double a_vgsteff[8], a_vdseff[8], a_abulk[8], a_abulk0[8], a_abovvgst[8], a_nstar[8];
+    alignas(64) double a_ueff[8], a_esatl[8], a_idovvds[8], a_rds[8], a_coxeff[8], a_vds_iv[8];
+    if (tn_on) {
+        Vgsteff.store(a_vgsteff);
+        Vdseff.store(a_vdseff);
+        Abulk_pre_keta.store(a_abulk);
+        Abulk0.store(a_abulk0);
+        (Abulk / Vgst2Vtm).store(a_abovvgst);
+        nstar_v.store(a_nstar);
+        ueff.store(a_ueff);
+        EsatL.store(a_esatl);
+        Ids.store(a_idovvds);
+        Rds.store(a_rds);
+        Coxeff_iv.store(a_coxeff);
+        Vds.store(a_vds_iv);
+    }
+
     int noncon_local = 0;
     const int not_initfix = !(ckt->CKTmode & MODEINITFIX);
     const int ni_method = ckt->CKTintegrateMethod;
@@ -2643,6 +2667,44 @@ static int eval_chunk_simd8_tpl(B4v5Simd8Chunk * __restrict__ c, CKTcircuit *ckt
         h->BSIM4v5cbd  = a_cbd[l];
         h->BSIM4v5gbd  = a_gbd[l];
         h->BSIM4v5csub = a_csub[l];
+        if (tn_on) {
+            BSIM4v5model *tm = c->mod[l];
+            struct bsim4v5SizeDependParam *tp = h->pParam;
+            h->BSIM4v5Vgsteff      = a_vgsteff[l];
+            h->BSIM4v5Vdseff       = a_vdseff[l];
+            h->BSIM4v5Abulk        = a_abulk[l];
+            h->BSIM4v5AbovVgst2Vtm = a_abovvgst[l];
+            h->BSIM4v5nstar        = a_nstar[l];
+            h->BSIM4v5ueff         = a_ueff[l];
+            h->BSIM4v5EsatL        = a_esatl[l];
+            h->BSIM4v5grdsw   = (a_rds[l] > 0.0) ? (1.0 / a_rds[l]) : 0.0;
+            {
+                double idov = a_idovvds[l];
+                if (idov <= 1.0e-9) idov = 1.0e-9;
+                h->BSIM4v5IdovVds = idov * h->BSIM4v5nf;
+            }
+            if (tm->BSIM4v5tnoiMod == 0) {
+                double ab_cv = a_abulk0[l] * tp->BSIM4v5abulkCVfactor;
+                double vdsat_cv = (ab_cv != 0.0) ? (a_vgsteff[l] / ab_cv) : 0.0;
+                double t0_cv = vdsat_cv - a_vds_iv[l] - DELTA_4;
+                double t1_cv = std::sqrt(t0_cv * t0_cv + 4.0 * DELTA_4 * vdsat_cv);
+                double vdseff_cv;
+                if (a_vds_iv[l] == 0.0) {
+                    vdseff_cv = 0.0;
+                } else if (t0_cv >= 0.0) {
+                    vdseff_cv = vdsat_cv - 0.5 * (t0_cv + t1_cv);
+                } else {
+                    double t3_cv = (DELTA_4 + DELTA_4) / (t1_cv - t0_cv);
+                    vdseff_cv = vdsat_cv * (1.0 - t3_cv);
+                }
+                double q_t0 = ab_cv * vdseff_cv;
+                double q_t1 = 12.0 * (a_vgsteff[l] - 0.5 * q_t0 + 1.0e-20);
+                double q_t2 = vdseff_cv / q_t1;
+                double q_t3 = q_t0 * q_t2;
+                h->BSIM4v5qinv = a_coxeff[l] * tp->BSIM4v5weffCV * h->BSIM4v5nf *
+                                 tp->BSIM4v5leffCV * (a_vgsteff[l] - 0.5 * q_t0 + ab_cv * q_t3);
+            }
+        }
         h->BSIM4v5gbgs = a_gbgs[l];
         h->BSIM4v5gbds = a_gbds[l];
         h->BSIM4v5gbbs = a_gbbs[l];
