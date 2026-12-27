@@ -4660,7 +4660,7 @@ diff -ruN '--exclude=.git' pm48_orig/src/osdi/osdiinit.c pm48_v14/src/osdi/osdii
    OSDIinfo->DEVbindCSC = OSDIbindCSC;
 diff -ruN '--exclude=.git' pm48_orig/src/osdi/osdiload.c pm48_v14/src/osdi/osdiload.c
 --- a/src/osdi/osdiload.c	2026-12-27 11:51:29.890719619 +0900
-+++ b/src/osdi/osdiload.c	2026-12-27 12:33:06.663016301 +0900
++++ b/src/osdi/osdiload.c	2026-12-27 14:55:03.974633145 +0900
 @@ -13,6 +13,7 @@
  #include "ngspice/memory.h"
  #include "ngspice/ngspice.h"
@@ -4763,14 +4763,7 @@ diff -ruN '--exclude=.git' pm48_orig/src/osdi/osdiload.c pm48_v14/src/osdi/osdil
  #define NUM_SIM_PARAMS 10
  char *sim_params[NUM_SIM_PARAMS + 1] = {
      "iniLim", "gmin", "gdev", "tnom", 
-@@ -282,13 +370,94 @@
- 
- static void eval(const OsdiDescriptor *descr, const GENinstance *gen_inst,
-                  void *inst, OsdiExtraInstData *extra_inst_data,
--                 void *model, OsdiSimInfo *sim_info) {
-+                 const void *model, const OsdiSimInfo *sim_info) {
- 
-   OsdiNgspiceHandle handle =
+@@ -288,7 +376,88 @@
        (OsdiNgspiceHandle){.kind = 3, .name = gen_inst->GENname};
    /* TODO initial conditions? */
    extra_inst_data->eval_flags = descr->eval(&handle, inst, model, sim_info);
