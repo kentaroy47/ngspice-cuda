@@ -37,7 +37,7 @@ jobs:
           nm -D ci_inst/lib/libngspice.so | grep -q "ngSpice_Reset"
           mkdir -p ci_build/noomp_inc/ngspice
           sed '/#define USE_OMP/d' ci_build/build_obj/src/include/ngspice/config.h > ci_build/noomp_inc/ngspice/config.h
-          for src in osdiload.c osditrunc.c osdisetup.c osdiinit.c; do
+          for src in osdiload.c osditrunc.c osdisetup.c osdiinit.c osdinoise.c osdiparam.c; do
             gcc -O2 -Wall -Wextra -Werror -DHAVE_CONFIG_H \
               -Ici_build/noomp_inc -Ici_build/build_obj/src/include \
               -Ici_build/ngspice-47/src/include -Ici_build/ngspice-47/src/osdi \
@@ -65,6 +65,12 @@ jobs:
           NGSPICE_BIN="$GITHUB_WORKSPACE/ci_inst/bin/ngspice" \
           NGSPICE_LIB="$GITHUB_WORKSPACE/ci_inst/lib/libngspice.so" \
           MODE=cpu python3 ./bench/test_v13.py
+
+      - name: Run v1.4.0 RLCK + freq-RCR + DCop/.dc + Arena/OpenMP-noise suite (MODE=cpu)
+        run: |
+          NGSPICE_BIN="$GITHUB_WORKSPACE/ci_inst/bin/ngspice" \
+          NGSPICE_LIB="$GITHUB_WORKSPACE/ci_inst/lib/libngspice.so" \
+          MODE=cpu python3 ./bench/test_v14.py
 
   cuda-cross-compile:
     name: CUDA + cuDSS Cross-Compile (CLI + libngspice.so + wheel, x86-64-v3)
@@ -124,6 +130,7 @@ jobs:
           NGSPICE_LIB="$PWD/install/lib/libngspice.so" MODE=cpu .venv_ci/bin/python ./bench/test_pyngspice.py
           NGSPICE_LIB="$PWD/install/lib/libngspice.so" MODE=cpu .venv_ci/bin/python ./bench/test_trannoise.py
           NGSPICE_BIN="$PWD/install/bin/ngspice" NGSPICE_LIB="$PWD/install/lib/libngspice.so" MODE=cpu .venv_ci/bin/python ./bench/test_v13.py
+          NGSPICE_BIN="$PWD/install/bin/ngspice" NGSPICE_LIB="$PWD/install/lib/libngspice.so" MODE=cpu .venv_ci/bin/python ./bench/test_v14.py
           echo "CUDA CLI + libngspice.so cross-compile & runtime load verification PASSED!"
 
   pre-master-48-and-upstream-prs:

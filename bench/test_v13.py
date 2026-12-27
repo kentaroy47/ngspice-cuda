@@ -174,7 +174,7 @@ def test_v13_1_sp_and_rf_noise(lib_path: str, mode: str) -> None:
 
     if mode == "gpu":
         with _capture_fd2() as cap:
-            with NgspiceCudaSession(lib_path, use_gpu=True, omp_threads=4, verbose=True) as sim:
+            with NgspiceCudaSession(lib_path, use_gpu=True, preset="conservative", omp_threads=4, verbose=True) as sim:
                 sim.load_netlist(net_4p)
                 dt_gpu_4p = sim.sp("lin", 60, "100meg", "20g", do_noise=False)
                 gpu_4p = sim.vectors(s4_keys)
@@ -209,7 +209,7 @@ def test_v13_1_sp_and_rf_noise(lib_path: str, mode: str) -> None:
 
     if mode == "gpu":
         with _capture_fd2() as cap:
-            with NgspiceCudaSession(lib_path, use_gpu=True, omp_threads=4, verbose=True) as sim:
+            with NgspiceCudaSession(lib_path, use_gpu=True, preset="conservative", omp_threads=4, verbose=True) as sim:
                 sim.load_netlist(net_2p)
                 dt_gpu_rf = sim.sp("lin", 50, "100meg", "10g", do_noise=True)
                 gpu_rf = sim.vectors(rf_keys)

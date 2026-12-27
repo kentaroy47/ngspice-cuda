@@ -114,6 +114,7 @@ extern int cudss_t1_cap_commit_step_gpu(
     const int *d_Ap,
     const int *d_Ai,
     const double *d_Ax_Clin,
+    const unsigned char *d_is_volt,
     const double *d_x,
     const double *d_b_C,
     double *d_q_nodal_0,
@@ -2099,7 +2100,7 @@ static void cudss_klu_t1_gpucap_commit_step_impl(KLUmatrix *km, int is_gear, int
     CudssKluCtx *ctx = (CudssKluCtx *) km->CUDSSctx;
     if (!ctx->gpucap_ready) return;
     cudss_t1_cap_commit_step_gpu(
-        ctx->d_Ap, ctx->d_Ai, ctx->d_Ax_Clin, ctx->d_x, ctx->d_b_C,
+        ctx->d_Ap, ctx->d_Ai, ctx->d_Ax_Clin, ctx->d_is_volt, ctx->d_x, ctx->d_b_C,
         ctx->d_q_nodal[0], ctx->d_i_nodal[0], ctx->n,
         ctx->n_caps, ctx->d_cap_pos, ctx->d_cap_neg, ctx->d_cap_val,
         ctx->d_cap_q, ctx->d_cap_c[0], ctx->d_cap_c[1],
@@ -2584,7 +2585,8 @@ static void cudss_klu_t1_mos_gather_fill_work(
     double ag_ref = fabs(ctx->chord_ag0_fac);
     if (ag_ref < 1.0) ag_ref = 1.0;
     int ag0_same = (fabs(ag0 - ctx->chord_ag0_fac) <= 1.0e-7 * ag_ref);
-    int eff_exact = (ctx->gmres_exact_mode || (is_pred && !km->CUDSS_gear_pred_active)) ? 1 : 0;
+    int is_dc_exact = (km->CUDSS_in_dc > 0 && !km->CUDSS_in_dctran) ? 1 : 0;
+    int eff_exact = (ctx->gmres_exact_mode || is_dc_exact || (is_pred && !km->CUDSS_gear_pred_active)) ? 1 : 0;
     double vsc = eff_exact ? 0.02 : 0.35;
     w->l2w_active = (w->check_chord && ag0_same && ctx->l2w_en > 0 && ctx->l2w_ready && ctx->h_nl_row != NULL);
     w->l2w_exact  = eff_exact;
@@ -2817,10 +2819,13 @@ static int cudss_klu_factor(KLUmatrix *km, int full_factor, double piv_tol, doub
                 allow_ok = 2;
             }
         }
+        const int eff_max_it = (allow_ok == 2 && km->CUDSS_in_dc > 0)
+                               ? ((ctx->chord_max_iterno > 40) ? ctx->chord_max_iterno : 40)
+                               : ctx->chord_max_iterno;
         if (reuse_lu_en && ctx->chord_ready && ctx->chord_fac_valid &&
             !full_factor && ctx->has_factored && !ctx->need_reanalyze &&
             allow_ok > 0 &&
-            km->CUDSS_chord_iterno <= ctx->chord_max_iterno &&
+            km->CUDSS_chord_iterno <= eff_max_it &&
             km->CUDSS_chord_vprev != NULL &&
             gmin_gpu == ctx->chord_gmin_fac)
         {

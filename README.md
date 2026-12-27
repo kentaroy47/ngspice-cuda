@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/kentaroy47/ngspice-cuda/actions/workflows/ci.yml/badge.svg)](https://github.com/kentaroy47/ngspice-cuda/actions/workflows/ci.yml)
 
-**v1.3.0 — Up to 363× Faster Large R+C+CC PEX Transient, Native GPU `.sp` RF S-Parameters & Noise Figure, +6% Overhead Full-Chip White+1/f Transient Noise, Multi-GPU Zero-Parse `NgspiceCudaPool`, and `pre-master-48` Support**
+**v1.4.0 — Up to 380× Faster PEX `.dc` Sweeps & 82× Faster Full-Chip `DCop`, Up to 363× Faster PEX `.tran`, Full RLCK (`L+K+VSRC+E/G/H/F`) GPU Tier-1, Frequency-Bounded RF RCR, Arena `CKTsetup`, and OpenMP Active `.noise`/`.sp`**
 
-*大規模 R+C+CC ポストレイアウト PEX 過渡解析を CUDA（FP64）で最大 363 倍高速化し、ネイティブ GPU `.sp` RF S パラメータ＋雑音指数（`NF`/`NFmin`/`Rn`/`SOpt`/`Cy`）・+6% オーバーヘッドの全チップ自動過渡ノイズ（熱雑音＋定常 OU $1/f$ フリッカ）・マルチ GPU ゼロ再パース並列プール `NgspiceCudaPool`・cuDSS ハイブリッドメモリを備えた ngspice パッチセット（v1.3.0）*
+*大規模 R+C+CC／RLCK ポストレイアウト PEX 回路を CUDA（FP64）で高速化する ngspice パッチセット（v1.4.0）：`.dc` スイープ最大 380 倍・実チップ `DCop` 82 倍・`.tran` 最大 363 倍・`.sp` 最大 41 倍・フル RLCK GPU Tier-1・周波数制限インメモリ RF RCR・Paged-Arena `CKTsetup`・OpenMP 並列アクティブ `.noise`/`.sp+NOISE`・+6% 過渡ノイズ・マルチ GPU `NgspiceCudaPool` 完備*
 
 `ngspice-cuda` is a drop-in CUDA sparse direct solver backend and frontend/host acceleration patchset for mainline [ngspice-47](https://ngspice.sourceforge.io/). It keeps `ngspice`'s analytical compact models (`BSIM4`, `OSDI`, `XSPICE`) untouched while offloading large post-layout parasitic networks to NVIDIA GPUs in IEEE-754 **FP64**.
 
@@ -13,13 +13,12 @@
 > **Small pre-layout schematics do NOT get faster on GPU.** Below a few thousand nodes, CPU KLU already fits in L2/L3 cache (`0.03–0.5 ms/iter`), so GPU launch overhead makes them slower if forced. By default (`NGSPICE_CUDSS_MIN_N=5000`), `ngspice-cuda` **automatically keeps small schematics on CPU KLU** (100% stock `ngspice-47` stepping) and routes only large post-layout **R+C+CC PEX** matrices (tens of thousands to >1M nodes) to the GPU.
 
 ### Key Highlights
-- **Up to 363× Faster FP64 PEX Transient**: Scales to unreduced `1.31M`-equation full-macro PEX in `4.6 GB` VRAM and beats 16-thread commercial parallel SPICE (`1.36×–3.03×`) on 100% unmodified 11-bit SAR ADC PEX netlists using a single GPU and zero external scripts.
-- **Up to 60× Faster Native `.ac`, `.noise`, and `.sp` RF S-Parameter / RF Noise Figure**: Offloads broadband sweeps (`CUDA_C_64F` Uniform-Batch with affine `Y(ω) = A₀ + ωD` assembly and automatic 1-step FP64 iterative refinement for exact `VSRC` port currents), fixes upstream KLU `.noise` and `.sp` node-collapsing bugs for both GPU and non-CUDA CPU builds, and accelerates 4-port 35.3k-node 3D PEX `.sp` **`34.3×`** (`1.08e-11` parity) and 2-port 13.8k-node Active LNA `.sp + RF NOISE` **`20.6×`** (`3.55e-11` parity).
-- **40× Faster PDK Frontend & Fast Device Evaluation**: Lazy `.lib` section loading, post-`.if`/post-`numparam` multi-bin `.model` deduplication (`0.0000 mV` diff, Monte Carlo `AGAUSS` & `altermod` safe), flat-OpenMP OSDI FinFET evaluation, and 8-wide AVX-512F `BSIM4v5`.
-- **Near-Zero-Overhead Automatic GPU/CPU Transient Noise (`NGSPICE_CUDSS_TRANNOISE=1`) & cuDSS Hybrid Memory (`NGSPICE_CUDSS_HYBRID_MEM=1`)**:
-  - Zero-netlist-edit broadband thermal + stationary 32-pole Ornstein–Uhlenbeck $1/f^{\gamma}$ flicker noise across **all PEX resistors** (stateless GPU `Philox4x32-10` FP64 Box–Muller injected directly in VRAM with `3.25e-19 V` 1-ULP GPU-vs-CPU parity), **`BSIM4v5`/`BSIM4`** MOSFETs, and **any OpenVAF OSDI compact model** (`BSIM-CMG` 7nm FinFET verified vs. `.noise`). Per-timepoint active RHS caching + hoisted OpenMP OU stepping delivers **`0.000e+00 V`** thread-count bit-identity and slashes real-chip 53.8k-node SKY130 DSM PEX (`134,942` R + `3,646` MOS) overhead to just **`1.02×` (+2.3%) white (`8.94 s`)** and **`1.06×` (+6.1%) white+$1/f$ (`9.27 s`, `2.93×` faster than v1.2.0)** vs. noiseless `8.74 s` (`>110×` vs. noiseless CPU KLU).
-  - **cuDSS Hybrid GPU+Host Memory Mode (`NGSPICE_CUDSS_HYBRID_MEM=1`)**: Spills oversized LU factors cleanly to pinned host RAM for `.tran` and `.ac`/`.noise`/`.sp` (auto-suppressing incompatible `MULTIBLOCK`/`COLAMD` and clamping VRAM limits to `>= CUDSS_DATA_HYBRID_DEVICE_MEMORY_MIN`; verified on 53.8k-node / `774k`-nnz SKY130 DSM in `77.6 MB` VRAM with `max_diff = 2.33e-8 V`).
-- **Multi-GPU Zero-Parse `NgspiceCudaPool`, `pyngspice-cuda`, `pre-master-48` Branch, Docker & CI**: Persistent multi-GPU/multi-worker Python pool (`NgspiceCudaPool`) and multi-GPU CLI (`scripts/ngspice_cuda_batch.py --gpus ...`) scale up to **`3.46×` on 3× Blackwell GPUs** (`1.64 s/corner` on 60.4k ASAP7 7nm FinFET PVT, **`4.08 s/seed`** on 53.8k SKY130 DSM white+$1/f$, **`1.25 s/seed`** on 35.6k PEX) with strict per-worker GPU isolation and zero repeated netlist parsing (`9.1×` faster Python `source()` via `ngbehavior`/`nomodcheck`). Ships unified `conservative`/`moderate`/`liberal` presets, dedicated `pre-master-48` branch, multi-stage `Dockerfile`, GitHub Actions CI, and zero-PDK test suites (`bench/test_v13.py`, `bench/test_trannoise.py`, `bench/test_pyngspice.py`, `bench/run_v1_tests.sh`). See [CHANGELOG.md](CHANGELOG.md) for full release history.
+- **Up to 380× Faster PEX `.dc` Sweeps & 82× Faster Full-Chip `DCop` (`-32.5%` Cold-Start `.tran`)**: Extends GPU Tier-1 linear templates + Exact-Newton Mode-3 Woodbury/GMRES to `CKTop` and `DCtrCurv` (`.dc` on `V`/`I`/`R`/`temp` and `pre-master-48` `@inst[param]`), with `.nodeset`/`.ic` `ZeroNoncurRow` parity (`0.000e+00 V`), dynamic `Gmin` GPU tracking, and `pyngspice-cuda` `sim.dc()` / `NgspiceCudaPool` `'dc'` support. Accelerates real-chip 53.8k SKY130 DSM `DCop` **`81.8×`** on Ada (`124.50 s → 1.52 s`, `|ΔV| = 1.6e-33 V`) / **`80.2×`** on Blackwell (`129.53 s → 1.62 s`), slashes cold-start 10 ns `.tran` **`32.5%`** (`9.07 s → 6.12 s`), and runs 35.6k PEX 51-pt `.dc` **`380×`** faster (`306.17 s → 0.80 s`, `4.66e-13 V` max diff; 201-pt in `1.19 s`, 12-temp × 201-pt = 2,412 DC pts in **`5.26 s`** on 3× Blackwell GPUs).
+- **Up to 363× Faster FP64 PEX Transient + Full Coupled RLCK (`L+K+VSRC+E/G/H/F`) GPU Tier-1**: Pre-stamps inductors (`±1`, `-L/m`), mutual couplings (`-M`), voltage sources (`±1`, RF port `Y₀`), and linear controlled sources (`E/G/H/F`) into GPU templates (`nnz_nl = 1.2%` on 35k RLCK meshes), adds flat OpenMP SoA `IND_t1` + fused `BSIM4` load+gather, accelerating 35k coupled RLCK interposer/PDN `.tran` **`4.20×`** (`11.76 s → 2.80 s`, `cons` `5.04e-7 V` diff). Scales to unreduced `1.31M`-equation full-macro PEX in `4.6 GB` VRAM and beats 16-thread commercial parallel SPICE (`1.36×–3.03×`) on 100% unmodified 11-bit SAR ADC PEX netlists using a single GPU.
+- **Up to 60× Faster Native `.ac`, `.noise`, `.sp` RF S-Parameters/Noise Figure + Frequency-Bounded RF RCR & OpenMP Active Noise**: Offloads broadband sweeps (`CUDA_C_64F` Multi-RHS UBatch with affine `Y(ω) = A₀ + ωD` assembly and automatic 1-step FP64 iterative refinement), adds frequency-bounded in-memory RCR (`r_short=0`, adaptive $\tau_{\max} = \min(\tau, \varepsilon_{\mathrm{ac}} / 2\pi f_{\max})$, up to `40.8×` on 4-port 35.3k `.sp` and `24.3×` on 2-port LNA `.sp+NOISE` with `< 0.09%` error up to 40 GHz on RC trees), and OpenMP-parallelizes active `BSIM4`/`BSIM4v5`/`OSDI` `.noise` and `.sp+NOISE` (**`1.91×–2.32×`** at 16T, `0.000e+00` 1T-vs-4T parity).
+- **40× Faster PDK Frontend, Paged-Arena `CKTsetup` & Lean `OSDIload`**: Replaces $O(N \log N)$ pointer-chasing `SMPconvertCOOtoCSC` + `bsearch` `KLUbindCSC` with a 64k-entry paged COO arena, $O(N+\text{nnz})$ counting sort, and $O(1)$ `KLUbindLookup` (plus fixes an upstream KLU `SMPfindElt` crash on compacted `.ic`/`.nodeset` nodes), pairs with lazy `.lib` loading, post-`.if`/post-`numparam` multi-bin `.model` deduplication, 8-wide AVX-512F `BSIM4v5`, and Lean `OSDIload` (parallel `NIintegrate` + on-demand `OSDIask` `CALC_OP`, cutting 60.4k ASAP7 7nm OSDI warm `.tran` to **`3.80 s`**).
+- **Near-Zero-Overhead Automatic GPU/CPU Transient Noise (`NGSPICE_CUDSS_TRANNOISE=1`) & cuDSS Hybrid Memory (`NGSPICE_CUDSS_HYBRID_MEM=1`)**: Zero-netlist-edit thermal + stationary 32-pole OU $1/f^{\gamma}$ flicker noise across PEX resistors, `BSIM4v5`/`BSIM4`, and any OpenVAF OSDI model (`+2.3%` white / `+6.1%` white+$1/f$ overhead on 53.8k SKY130 DSM, `0.000e+00 V` thread bit-identity), plus Hybrid GPU+Host VRAM spilling for multi-million-node matrices.
+- **Multi-GPU Zero-Parse `NgspiceCudaPool`, `pyngspice-cuda`, `pre-master-48` Branch, Docker & CI**: Persistent multi-GPU worker pool (`NgspiceCudaPool`) and CLI (`scripts/ngspice_cuda_batch.py`) scale up to **`3.46×` on 3× Blackwell GPUs** (`1.38 s/corner` on 60.4k ASAP7 7nm PVT, **`2.2 ms/pt`** across 2,412 `.dc` points). Ships unified `conservative`/`moderate`/`liberal` presets, dedicated `pre-master-48` branch, multi-stage `Dockerfile`, GitHub Actions CI, and 5 zero-PDK verification suites (`bench/test_v14.py`, `bench/test_v13.py`, `bench/test_trannoise.py`, `bench/test_pyngspice.py`, `bench/run_v1_tests.sh`). See [CHANGELOG.md](CHANGELOG.md) for full release history.
 
 ---
 
@@ -31,10 +30,12 @@ Hardware: **Ada** = Xeon w5-3535X + 1× RTX 6000 Ada 48 GB; **Blackwell (BW)** =
 |---|---:|---:|---:|---:|---|
 | **Pre-layout Schematic** *(PDK-free, R=0)* | `839` | **`0.78 s`** | `1.83 s` *(forced)* | **`0.43×`** *(auto CPU)* | Stays on CPU KLU by default (`MIN_N=5000`) |
 | **PDK-Free RC-PEX `large` (`.tran`)** | `35.6k` | `729.3 s` | **`2.01 s`** *(Ada)* | **`363×`** vs. CPU KLU | `RMS 4.84 mV` (`cons` `17.0 µV`, `4.30 s`) |
+| **PDK-Free RC-PEX `large` (`.dc` 51-pt / 201-pt)** | `35.6k` | `306.2 s` *(51-pt)* | **`0.80 s`** / **`1.19 s`** *(Ada)* | **`380×`** *(51-pt)* | `max\|dV\| = 4.66e-13 V`; `cons` `1.23 s` (`249×`, `4.10e-13 V`) |
+| **3D Coupled RLCK Interposer/PDN (`.tran`)** | `33.9k` | `11.76 s` *(16T)* | **`2.80 s`** *(Ada)* | **`4.20×`** | `11.2k L + 5.6k K + 80 BSIM4`, `nnz_nl=1.2%`; `cons` `5.04e-7 V` |
 | **PDK-Free RC-PEX `large` (`.ac` / `.noise`, `F=201`)** | `35.6k` | `284 s` / `285 s` | **`4.74 s`** / **`4.86 s`** *(Ada)* | **`60×`** / **`59×`** | `.noise` `max_rel ≤ 9.3e-9` |
-| **3D Coupled RC-PEX (`.sp` 4-port / LNA `.sp+NOISE`)** | `35.3k` / `13.8k` | `259.4 s` / `30.0 s` | **`7.57 s`** / **`1.45 s`** *(Ada)* | **`34.3×`** / **`20.6×`** | `F=200`; `max_rel = 1.08e-11` / `3.55e-11` (`S/Cy/NF/NFmin/Rn/SOpt`) |
-| **ASAP7 7nm FinFET OSDI `medium`** | `14.2k` | `198.3 s` | **`1.24 s`** *(BW)* | **`160×`** vs. CPU KLU | `cons` `0.0000 mV` (`2.25 s`); `60.4k xl` in `4.35 s` |
-| **SKY130 15-Level SC-DSM** *(Full R+C+CC, 10 ns)* | `53.8k` | `1,045 s` tran | **`4.77 s`** tran (`13.5 s` E2E, Ada) | **`219×`** tran | `mean RMS 0.056 mV`; `40×` faster PDK load (`70.8 → 1.8 s`) |
+| **3D Coupled RC-PEX (`.sp` 4-port / LNA `.sp+NOISE`)** | `35.3k` / `13.8k` | `268.9 s` / `36.1 s` | **`6.59 s`** / **`1.48 s`** *(Ada)* | **`40.8×`** / **`24.3×`** | `F=200` (20 GHz); `cons` `7.19 s` (`1.07e-11`) / `1.51 s` (`3.53e-11`) |
+| **ASAP7 7nm FinFET OSDI `medium` / `xlarge`** | `14.2k` / `60.4k` | `198.3 s` / *>3 h* | **`1.24 s`** / **`3.80 s`** *(BW)* | **`160×`** *(med)* | `cons` `0.0000 mV`; `xl` cold `4.10 s`, 12-temp 3-GPU `16.56 s` |
+| **SKY130 15-Level SC-DSM** *(Full R+C+CC, `DCop` & 10 ns)* | `53.8k` | `124.5 s` OP / `1,045 s` tran | **`1.52 s`** OP / **`6.12 s`** cold *(Ada)* | **`81.8×`** OP / **`219×`** tran | `DCop` `1.6e-33 V` (BW `80.2×`); cold `.tran` **`-32.5%`** vs. v1.3 (`9.07 s`) |
 | **SKY130 11-bit SAR — Design 1** *(256-pt Unmod)* | `38.3k` | `~48–90 h` *(est.\*)* | **`32.98 min`** *(Ada)* | **`1.36×`** vs. 16T Comm. | `256/256 (100%) ≤ 1 LSB`, `RMS 0.204 LSB`, setup `2.7 s` |
 | **SKY130 11-bit SAR — Design 2** *(256-pt Unmod)* | `33.5k` | `~8.1 h` *(est.\*)* | **`34.67 min`** *(Ada)* | **`3.03×`** vs. 16T Signoff\*\* | `256/256 (100%) ≤ 1 LSB`, `63.46` vs. `63.78 dB`, setup `2.4 s` |
 | **Sub-100 nm Foundry Tile** *(R+C+CC, `cons`)* | `26.2k` | `1,288 s` tran | **`12.26 s`** tran *(BW)* | **`105×`** (`cons`) | `0.3–2.2 mV` RMS; `1.31M`-eq macro runs in `7m 44s` (`4.6 GB`) |
@@ -61,55 +62,56 @@ CUDA_HOME=/usr/local/cuda ./scripts/build_ngspice_cuda.sh
 ```
 
 ### Zero-Parse Python API (`pyngspice-cuda`), Multi-GPU `NgspiceCudaPool` & Transient Noise Sweeps
-Install the zero-dependency Python wrapper (`pip install .` or `PYTHONPATH=./python`) to load large PEX decks & PDKs once into `libngspice.so` and run in-process `alter` / `altermod` / `set_temp` / `set_trannoise` / `set_hybrid_mem` / `tran` / `ac` / `sp` / `noise` sweeps across 1 or more GPUs with direct NumPy vector readback (zero disk I/O, zero re-parse):
+Install the zero-dependency Python wrapper (`pip install .` or `PYTHONPATH=./python`) to load large PEX decks & PDKs once into `libngspice.so` and run in-process `alter` / `altermod` / `set_temp` / `set_trannoise` / `set_hybrid_mem` / `op` / `dc` / `tran` / `ac` / `sp` / `noise` sweeps across 1 or more GPUs with direct NumPy vector readback (zero disk I/O, zero re-parse):
 
 ```python
 from pyngspice_cuda import NgspiceCudaSession, NgspiceCudaPool
 
-# 1. Single-GPU Zero-Parse Session (.tran / .sp / trannoise)
+# 1. Single-GPU Zero-Parse Session (.dc / .tran / .sp / trannoise)
 with NgspiceCudaSession(
     preset="moderate", use_gpu=True, omp_threads=16, ngbehavior="hsa", nomodcheck=True
 ) as sim:
-    sim.source("your_pex_deck.cir")                  # Parse netlist & PDK once (~4.6s on 53.8k SKY130)
+    sim.source("your_pex_deck.cir")                  # Parse netlist & PDK once (~5.2s on 53.8k SKY130)
+    sim.dc("Vclk", 0.0, 1.8, 0.009)                  # 201-pt GPU Tier-1 .dc transfer curve (1.19s on 35.6k)
     sim.sp("lin", 200, "100meg", "20g", do_noise=True)
     s21, nf = sim.vector("S_2_1"), sim.vector("NF")
 
-# 2. Multi-GPU / Multi-Worker Zero-Parse Pool (PVT corners or Monte-Carlo transient noise)
+# 2. Multi-GPU / Multi-Worker Zero-Parse Pool (PVT corners, .dc sweeps, or Monte-Carlo trannoise)
 with NgspiceCudaPool(
     "your_pex_deck.cir", gpus=[0, 1, 2], workers_per_gpu=2,
     preset="moderate", ngbehavior="hsa", nomodcheck=True,
 ) as pool:
     tasks = [
         {
-            "trannoise": {"enabled": True, "fmax": "5G", "fmin": "1meg", "seed": s},
-            "tran": {"tstep": "20p", "tstop": "10n", "tmax": "20p"},
-            "vectors": ("time", "v(out)"),
+            "temp": float(tc),
+            "dc": {"src": "Vclk", "start": 0.0, "stop": 1.8, "step": 0.009},
+            "vectors": ("v-sweep", "v(out_0)"),
         }
-        for s in range(1, 13)
+        for tc in range(0, 120, 10)
     ]
     results = pool.run_sweep(tasks, raise_on_error=True)
 ```
 
-*Measured on real-chip 53.8k-node SKY130 DSM PEX (`134,942` R + `148,901` C + `3,646` `BSIM4v5`, 10 ns, `tmax=20 ps`, `moderate`): `source()` **`4.57 s`** (`9.1×` faster than v1.2.0 default), white noise **`8.94 s`** (`1.02×` vs. noiseless `8.74 s`), white+$1/f$ (`1 MHz–5 GHz`) **`9.27 s`** (`1.06×`, `2.93×` faster than v1.2.0), wide-band 32-pole (`10 Hz–5 GHz`) **`9.56 s`** (`1.09×`). Multi-GPU `NgspiceCudaPool` on 3× Blackwell GPUs: **SKY130 DSM 53.8k 12-seed white+$1/f$** `130.7 s →` **`48.9 s` (`4.08 s/seed`, `2.67×`)**; **PDK-free 35.6k 12-seed white+$1/f$** `45.5 s →` **`15.0 s` (`3.03×`, `1.25 s/seed`)**; **ASAP7 7nm 60.4k 12-temp PVT** `68.0 s →` **`19.6 s` (`3.46×`, `1.64 s/corner`)**. On 1× Ada GPU (`wpg=2`): 6-seed DSM white+$1/f$ = **`42.88 s` (`7.15 s/seed`, `1.30×`)**.*
+*Measured on 3× Blackwell GPUs via `NgspiceCudaPool` (`moderate`): **35.6k PEX 12-temp × 201-pt `.dc` (2,412 DC pts)** `13.63 s →` **`5.26 s` (`2.59×`, `2.2 ms/pt`)**; **ASAP7 7nm 60.4k 12-temp PVT** `40.79 s →` **`16.56 s` (`2.46×`, `1.38 s/corner`)**; **SKY130 DSM 53.8k 12-seed white+$1/f$** `130.7 s →` **`48.9 s` (`4.08 s/seed`, `2.67×`)**; **PDK-free 35.6k 12-seed white+$1/f$** `45.5 s →` **`15.0 s` (`3.03×`, `1.25 s/seed`)**.*
 
 ### Docker / Apptainer (HPC Clusters)
 ```bash
 # Build portable Volta..Blackwell runtime image (CLI + libngspice.so + pyngspice-cuda + cuDSS):
-docker build -t ngspice-cuda:1.3.0 .
+docker build -t ngspice-cuda:1.4.0 .
 # Or target a specific GPU architecture for faster builds (e.g., Ada=89, Hopper=90):
-docker build --build-arg CUDA_ARCH=89 -t ngspice-cuda:1.3.0-sm89 .
+docker build --build-arg CUDA_ARCH=89 -t ngspice-cuda:1.4.0-sm89 .
 
 # Run on a GPU workstation:
-docker run --rm --gpus all -v "$PWD:/work" -w /work ngspice-cuda:1.3.0 \
+docker run --rm --gpus all -v "$PWD:/work" -w /work ngspice-cuda:1.4.0 \
   ngspice -b your_pex_deck.cir
 
 # Run on Slurm / LSF HPC clusters via Apptainer / Singularity (ldconfig baked in, survives --cleanenv):
-apptainer build ngspice-cuda.sif docker-daemon://ngspice-cuda:1.3.0
+apptainer build ngspice-cuda.sif docker-daemon://ngspice-cuda:1.4.0
 apptainer exec --nv --cleanenv ngspice-cuda.sif ngspice -b your_pex_deck.cir
 ```
 
 ### Run Your Own Netlist
-Add `.option klu` (and `.option rshunt=1e12` for floating PEX cap nodes). Set `OMP_NUM_THREADS=8..16` on workstations/servers. Standard `.tran`, `.op`, `.ac`, and `.noise` commands accelerate automatically on GPU:
+Add `.option klu` (and `.option rshunt=1e12` for floating PEX cap nodes). Set `OMP_NUM_THREADS=8..16` on workstations/servers. Standard `.tran`, `.op`, `.dc`, `.ac`, `.noise`, and `.sp` commands accelerate automatically on GPU:
 
 ```bash
 # 1. Default Unified Mode (preset=moderate: best speed/accuracy balance for .tran, plus native GPU .ac/.noise):
@@ -149,7 +151,10 @@ NGSPICE_LIB=./install/lib/libngspice.so python3 ./bench/test_trannoise.py
 # 4. v1.3.0 RF .sp/Noise, Cached Parallel Active Trannoise & Multi-Worker Pool verification suite:
 NGSPICE_BIN=./install/bin/ngspice NGSPICE_LIB=./install/lib/libngspice.so python3 ./bench/test_v13.py
 
-# 5. PDK-free CPU KLU vs. GPU cuDSS benchmark suite:
+# 5. v1.4.0 RLCK Tier-1, Frequency-Bounded RCR, GPU DCop/.dc, Arena Setup & OpenMP Active Noise suite:
+NGSPICE_BIN=./install/bin/ngspice NGSPICE_LIB=./install/lib/libngspice.so python3 ./bench/test_v14.py
+
+# 6. PDK-free CPU KLU vs. GPU cuDSS benchmark suite:
 OMP_NUM_THREADS=8 NGSPICE_BIN=./install/bin/ngspice ./bench/run_bench.sh
 # Add the 35.6k-eq large preset (~12 min CPU KLU vs. ~2.0–2.5 s GPU):
 OMP_NUM_THREADS=8 PRESETS="schematic medium large" NGSPICE_BIN=./install/bin/ngspice ./bench/run_bench.sh
@@ -280,7 +285,8 @@ Evaluated on 1× Blackwell Max-Q 96 GB vs. 8-thread CPU baselines on EPYC (`cons
 | `NGSPICE_CUDSS` | `1` | Master switch (`1` = GPU cuDSS, `0` = stock CPU KLU) |
 | `NGSPICE_CUDSS_PRESET` | `moderate` | Accuracy/speed preset: `conservative` (stock LTE/Newton), `moderate` (default), or `liberal` (fastest). Auto-disabled on `NGSPICE_CUDSS=0` or `N < MIN_N`. |
 | `NGSPICE_CUDSS_MIN_N` | `5000` | Minimum matrix dimension `N` routed to GPU (smaller schematics stay on CPU) |
-| `NGSPICE_CUDSS_RCR` | `1` *(mod/lib)* / `0` *(cons)* | In-memory setup-time DC-exact Elmore-bounded passive RCR condensation (`0` disables; auto-disabled on `.ac`/`.noise`/`.dc`/`stop`/`@r[i]`) |
+| **`NGSPICE_CUDSS_RCR`** | `1` *(mod/lib)* / `0` *(cons)* | In-memory setup-time DC-exact Elmore-bounded passive RCR condensation (`0` disables; covers `.tran` and frequency-bounded `.ac`/`.noise`/`.sp` with `r_short=0`) |
+| **`NGSPICE_CUDSS_RCR_AC`** | `1` *(mod/lib)* / `0` *(cons)* | Override frequency-bounded in-memory RCR for `.ac`/`.noise`/`.sp` independently (`NGSPICE_CUDSS_RCR_AC_EPS` controls $\varepsilon_{\mathrm{ac}}$, default `0.005` mod / `0.015` lib) |
 | `NGSPICE_CUDSS_DEDUP_MODELS` | `1` | Post-`.if`/post-`numparam` identical subcircuit `.model` group deduplication (`0` disables; auto-disabled on `altermod`; preserves Monte Carlo `AGAUSS`/`UNIF`) |
 | `NGSPICE_CUDSS_AC` | `1` | Native GPU `CUDA_C_64F` Uniform-Batch solver for `.ac`, `.noise`, and `.sp` (`0` = CPU KLU) |
 | `NGSPICE_CUDSS_AC_BATCH` | `0` *(auto)* | Max frequencies per VRAM UBatch chunk (`0` = auto-sized to 55% free VRAM, cap `256`) |
@@ -403,8 +409,8 @@ ngspice-cuda/
 │   ├── cudss_t1_kernels.cu       # CUDA kernels: linear-RC, GPU cap RHS/trunc, Chord/Woodbury/GMRES, NIconv, affine UBatch
 │   └── b4v5_simd8.cpp            # Tier L1-B2: 8-wide pure AVX-512F+FMA BSIM4v5 (runtime CPUID guarded)
 ├── patches/
-│   ├── ngspice-47-cuda-cudss.patch             # Default stable unified patch against upstream ngspice-47 (64 files)
-│   ├── ngspice-pre-master-48-cuda-cudss.patch  # Optional patch against upstream pre-master-48 (62 files, pinned SHA)
+│   ├── ngspice-47-cuda-cudss.patch             # Default stable unified patch against upstream ngspice-47 (81 files)
+│   ├── ngspice-pre-master-48-cuda-cudss.patch  # Optional patch against upstream pre-master-48 (79 files, pinned SHA)
 │   └── upstream_prs/                           # 5 standalone pure-C git format-patch PRs (zero CUDA) for upstream pre-master-48
 ├── python/
 │   └── pyngspice_cuda.py         # Zero-dependency in-process Python API for libngspice.so (direct NumPy readback)
@@ -416,6 +422,7 @@ ngspice-cuda/
 │   ├── test_pyngspice.py         # Automated pyngspice-cuda / libngspice.so verification suite (GPU & CPU modes)
 │   ├── test_trannoise.py         # Automated v1.2.0 transient noise & Hybrid Memory physics suite
 │   ├── test_v13.py               # Automated v1.3.0 RF .sp/noise, parallel trannoise & NgspiceCudaPool suite
+│   ├── test_v14.py               # Automated v1.4.0 RLCK Tier-1, freq-RCR, DCop/.dc, Arena & OpenMP noise suite
 │   ├── gen_pex_bench.py          # Zero-PDK CMOS + 3D R+C+CC PEX netlist generator
 │   ├── run_bench.sh              # End-to-end CPU KLU vs. GPU cuDSS benchmark & accuracy verifier
 │   ├── verify_waveforms.py       # Uniform-grid waveform max/RMS diff checker
@@ -424,10 +431,10 @@ ngspice-cuda/
 ├── examples/
 │   └── noise_ubatch/             # Standalone CUDA_C_64F Uniform-Batch .noise reference prototype
 ├── docs/
-│   └── ROADMAP.md                # Phased development roadmap (v0.1.0 → v1.3.0 & v1.x)
+│   └── ROADMAP.md                # Phased development roadmap (v0.1.0 → v1.4.0 & v1.x)
 ├── Dockerfile                    # Multi-stage CUDA 12.6 + cuDSS + CLI + libngspice.so + pyngspice-cuda image
 ├── pyproject.toml                # PEP-621 packaging metadata for pyngspice-cuda
-├── CHANGELOG.md                  # Full version history (v0.1.0 → v1.3.0)
+├── CHANGELOG.md                  # Full version history (v0.1.0 → v1.4.0)
 └── LICENSE                       # Modified BSD 3-Clause (matching ngspice)
 ```
 
@@ -435,7 +442,7 @@ ngspice-cuda/
 
 ## Roadmap, Changelog & License
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for the completed Phase 0–4D milestones (`v0.1.0` → `v1.3.0`) and post-1.3 research directions, and [CHANGELOG.md](CHANGELOG.md) for the complete release history.
+See [docs/ROADMAP.md](docs/ROADMAP.md) for the completed Phase 0–4E milestones (`v0.1.0` → `v1.4.0`) and post-1.4 research directions, and [CHANGELOG.md](CHANGELOG.md) for the complete release history.
 
 - **License**: Modified BSD 3-Clause (matching upstream `ngspice`). NVIDIA `cuDSS` and CUDA Toolkit are external dependencies not redistributed here.
 - **Acknowledgements**: Built on [ngspice-47](https://ngspice.sourceforge.io/), [SuiteSparse KLU](https://github.com/DrTimothyAldenDavis/SuiteSparse), and [NVIDIA cuDSS](https://developer.nvidia.com/cudss).

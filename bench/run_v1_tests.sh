@@ -244,7 +244,7 @@ PY
 NGSPICE_CUDSS=0 "$NGSPICE_BIN" -b t3_ac_noise.cir > t3_cpu.log 2>&1
 mv t3_ac.dat t3_ac_cpu.dat && mv t3_nz.dat t3_nz_cpu.dat
 if [ "$MODE" = "gpu" ]; then
-  NGSPICE_CUDSS=1 NGSPICE_CUDSS_MIN_N=50 "$NGSPICE_BIN" -b t3_ac_noise.cir > t3_gpu.log 2>&1
+  NGSPICE_CUDSS=1 NGSPICE_CUDSS_PRESET=conservative NGSPICE_CUDSS_MIN_N=50 "$NGSPICE_BIN" -b t3_ac_noise.cir > t3_gpu.log 2>&1
   mv t3_ac.dat t3_ac_gpu.dat && mv t3_nz.dat t3_nz_gpu.dat
   "$PYTHON_BIN" - <<'PY'
 import numpy as np

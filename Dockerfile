@@ -1,24 +1,24 @@
 # Multi-stage Dockerfile for ngspice-cuda (CLI + libngspice.so + pyngspice-cuda + cuDSS)
 #
 # Build (default portable Volta..Blackwell PTX/SASS + x86-64-v3):
-#   docker build -t ngspice-cuda:1.3.0 .
+#   docker build -t ngspice-cuda:1.4.0 .
 #
 # Build for a specific GPU arch (faster compile, e.g., Ampere=80, Ada=89, Hopper=90):
-#   docker build --build-arg CUDA_ARCH=89 -t ngspice-cuda:1.3.0-sm89 .
+#   docker build --build-arg CUDA_ARCH=89 -t ngspice-cuda:1.4.0-sm89 .
 #
 # Native Blackwell (sm_120) SASS requires CUDA 12.8+ base images (default portable PTX
 # also JIT-compiles automatically on Blackwell):
 #   docker build \
 #     --build-arg CUDA_IMAGE=nvidia/cuda:12.8.1-devel-ubuntu24.04 \
 #     --build-arg CUDA_RUNTIME_IMAGE=nvidia/cuda:12.8.1-runtime-ubuntu24.04 \
-#     --build-arg CUDA_ARCH=120 -t ngspice-cuda:1.3.0-sm120 .
+#     --build-arg CUDA_ARCH=120 -t ngspice-cuda:1.4.0-sm120 .
 #
 # Run on GPU workstation:
-#   docker run --rm --gpus all -v "$PWD:/work" -w /work ngspice-cuda:1.3.0 \
+#   docker run --rm --gpus all -v "$PWD:/work" -w /work ngspice-cuda:1.4.0 \
 #     ngspice -b your_pex_deck.cir
 #
 # Run on HPC clusters (Slurm / LSF via Apptainer / Singularity):
-#   apptainer build ngspice-cuda.sif docker-daemon://ngspice-cuda:1.3.0
+#   apptainer build ngspice-cuda.sif docker-daemon://ngspice-cuda:1.4.0
 #   apptainer exec --nv --cleanenv ngspice-cuda.sif ngspice -b your_pex_deck.cir
 
 ARG CUDA_IMAGE=nvidia/cuda:12.6.3-devel-ubuntu24.04
@@ -95,7 +95,8 @@ ENV PATH="/opt/ngspice-cuda/bin:${PATH}" \
 RUN NGSPICE_CUDSS=0 ngspice --version && \
     MODE=cpu python3 /opt/ngspice-cuda/bench/test_pyngspice.py && \
     MODE=cpu python3 /opt/ngspice-cuda/bench/test_trannoise.py && \
-    NGSPICE_BIN=/opt/ngspice-cuda/bin/ngspice MODE=cpu python3 /opt/ngspice-cuda/bench/test_v13.py
+    NGSPICE_BIN=/opt/ngspice-cuda/bin/ngspice MODE=cpu python3 /opt/ngspice-cuda/bench/test_v13.py && \
+    NGSPICE_BIN=/opt/ngspice-cuda/bin/ngspice MODE=cpu python3 /opt/ngspice-cuda/bench/test_v14.py
 
 WORKDIR /work
 CMD ["ngspice", "--version"]

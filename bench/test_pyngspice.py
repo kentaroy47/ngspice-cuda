@@ -148,7 +148,8 @@ def main() -> None:
         assert "[ngspice-cuDSS" not in cpu_logs, f"CPU run unexpectedly invoked cuDSS:\n{cpu_logs}"
 
         if use_gpu:
-            # Flip GPU ON in-process WITHOUT re-parsing the netlist!
+            # Flip GPU ON in-process WITHOUT re-parsing the netlist! (conservative = exact lossless UBatch)
+            sim.set_preset("conservative")
             sim.set_gpu(True)
             seq_gpu = sim.log_seq
             with _capture_fd2() as err_gpu:
@@ -156,6 +157,7 @@ def main() -> None:
                 ac_gpu = sim.vector("v(n149)")
                 sim.noise("v(n149)", "Vin", "dec", 10, "1k", "1g")
                 nz_gpu = sim.vector("onoise_spectrum", plot=sim.latest_noise_spectrum_plot())
+            sim.set_preset("moderate")
             gpu_logs = "\n".join(sim.logs_since(seq_gpu)) + "\n" + "".join(err_gpu)
             # Verify GPU cuDSS actually executed (not silently fallen back to CPU KLU)
             assert "[ngspice-cuDSS AC UBatch]" in gpu_logs and "[ngspice-cuDSS NOISE UBatch]" in gpu_logs, (

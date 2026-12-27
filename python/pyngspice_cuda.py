@@ -40,7 +40,7 @@ __all__ = [
     "NgspiceTaskResult",
     "find_libngspice",
 ]
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 # Upstream src/sharedspice.c:runc() copies commands into a fixed 1024-byte stack buffer
 # via strncpy(buf, command, 1024) without forcing buf[1023] = '\0'.
@@ -752,6 +752,48 @@ class NgspiceCudaSession:
         """Run DC operating point (`.op`). Returns wall time in seconds."""
         return self._run_analysis("op")
 
+    def dc(
+        self,
+        src: str,
+        start: Union[float, str],
+        stop: Union[float, str],
+        step: Union[float, str],
+        *,
+        src2: Optional[str] = None,
+        start2: Optional[Union[float, str]] = None,
+        stop2: Optional[Union[float, str]] = None,
+        step2: Optional[Union[float, str]] = None,
+    ) -> float:
+        """Run DC transfer curve sweep (`dc src start stop step [src2 start2 stop2 step2]`).
+
+        Uses Tier-1 GPU pre-stamped linear RLCK matrices and Exact-Newton Woodbury/GMRES
+        reuse across sweep points when GPU acceleration is active.
+        Returns wall time in seconds.
+        """
+        def _check_dc_src(tok: str, label: str) -> str:
+            s = str(tok).strip()
+            if not s or any(ch.isspace() or ch in ";\n\r\x00'\"`$" for ch in s):
+                raise ValueError(f"Invalid {label} token for dc(): {tok!r}")
+            return s.lower()
+
+        args = [
+            "dc",
+            _check_dc_src(src, "src"),
+            _format_value(start),
+            _format_value(stop),
+            _format_value(step),
+        ]
+        if src2 is not None:
+            if start2 is None or stop2 is None or step2 is None:
+                raise ValueError("start2, stop2, and step2 are all required when src2 is set")
+            args.extend([
+                _check_dc_src(src2, "src2"),
+                _format_value(start2),
+                _format_value(stop2),
+                _format_value(step2),
+            ])
+        return self._run_analysis(" ".join(args))
+
     def tran(
         self,
         tstep: Union[float, str],
@@ -998,6 +1040,13 @@ def _resolve_pool_gpu_tokens(
 
 
 def _run_pool_analysis(sim: NgspiceCudaSession, task: Dict[str, Any]) -> float:
+    if "dc" in task and task["dc"] is not None:
+        spec = task["dc"]
+        if isinstance(spec, dict):
+            return sim.dc(**spec)
+        if isinstance(spec, (tuple, list)):
+            return sim.dc(*spec)
+        raise ValueError(f"Invalid 'dc' spec: {spec!r}")
     if "tran" in task and task["tran"] is not None:
         spec = task["tran"]
         if isinstance(spec, dict):
@@ -1031,7 +1080,7 @@ def _run_pool_analysis(sim: NgspiceCudaSession, task: Dict[str, Any]) -> float:
     if "command" in task and task["command"]:
         return sim._run_analysis(str(task["command"]))
     raise ValueError(
-        "Task must specify one analysis key: 'tran', 'ac', 'sp', 'noise', 'op', or 'command'."
+        "Task must specify one analysis key: 'dc', 'tran', 'ac', 'sp', 'noise', 'op', or 'command'."
     )
 
 

@@ -119,6 +119,7 @@ __global__ void k_spmv_clin_and_inodal(
     const int * __restrict__ d_Ap,
     const int * __restrict__ d_Ai,
     const double * __restrict__ d_Ax_Clin,
+    const unsigned char * __restrict__ d_is_volt,
     const double * __restrict__ d_x,
     const double * __restrict__ d_b_C,
     double * __restrict__ d_q0,
@@ -128,6 +129,13 @@ __global__ void k_spmv_clin_and_inodal(
 {
     int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= n) return;
+    /* d_Ax_Clin holds +C on SP_VOLTAGE rows and -L/-M on SP_CURRENT branch rows;
+     * GPU L0-A nodal cap history only owns SP_VOLTAGE rows (IND/MUT RHS is separate). */
+    if (d_is_volt && !d_is_volt[row]) {
+        d_q0[row] = 0.0;
+        d_i0[row] = 0.0;
+        return;
+    }
     int p_start = d_Ap[row];
     int p_end   = d_Ap[row + 1];
     double sum = 0.0;
@@ -1492,6 +1500,7 @@ int cudss_t1_cap_commit_step_gpu(
     const int *d_Ap,
     const int *d_Ai,
     const double *d_Ax_Clin,
+    const unsigned char *d_is_volt,
     const double *d_x,
     const double *d_b_C,
     double *d_q_nodal_0,
@@ -1513,7 +1522,7 @@ int cudss_t1_cap_commit_step_gpu(
     if (n > 0) {
         int grid_n = (n + block - 1) / block;
         k_spmv_clin_and_inodal<<<grid_n, block, 0, stream>>>(
-            d_Ap, d_Ai, d_Ax_Clin, d_x, d_b_C,
+            d_Ap, d_Ai, d_Ax_Clin, d_is_volt, d_x, d_b_C,
             d_q_nodal_0, d_i_nodal_0, ag[0], n);
     }
     if (n_caps > 0) {
