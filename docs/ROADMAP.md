@@ -106,7 +106,7 @@
 - **Zero-GPU GitHub Actions CI & Multi-Stage `Dockerfile`**:
   - Continuous verification of non-CUDA CPU KLU (`USE_CUDA=0`), `--disable-openmp` OSDI warnings, CUDA 12.6 `x86-64-v3` cross-compilation, object-level zero-`zmm` ABI checks, `pyngspice-cuda` wheel install, and Apptainer/Singularity-ready runtime Docker builds.
 
-## Phase 4C — Native Automatic GPU/CPU Transient Noise, cuDSS Hybrid Memory & `pre-master-48` Branch (v1.2.0, Current Release)
+## Phase 4C — Native Automatic GPU/CPU Transient Noise, cuDSS Hybrid Memory & `pre-master-48` Branch (v1.2.0, Completed)
 - **Native Automatic GPU/CPU Transient Noise (`NGSPICE_CUDSS_TRANNOISE=1`, Zero Netlist Edits)**:
   - Stateless `Philox4x32-10` FP64 Box–Muller $C^0$ piecewise-linear white noise injected directly in GPU VRAM across all linear PEX resistors (`3.25e-19 V` 1-ULP GPU-vs-CPU parity, cached per `CKTtime`, Nyquist-exact RCR compatible) + rollback-safe stationary 32-pole Ornstein–Uhlenbeck $1/f^{\gamma}$ flicker bank (with guard poles and zero-aliasing step-average bridge) across `BSIM4v5` (`0.000e+00 V` `SIMD8` parity), `BSIM4`, and universal OpenVAF `OSDI` compact models (`BSIM-CMG` 7nm FinFET verified via 3-frequency probe).
   - Verified on real-chip **53.8k-node SKY130 DSM PEX (`134,942` R + `148,901` C + `3,646` `BSIM4v5`)**: **`16.99 s`/seed** white (`1.61×` vs. noiseless `10.56 s`, `>60×` vs. noiseless CPU KLU) and `27.17 s` white+$1/f$ (`1 MHz–5 GHz`) via zero-parse `pyngspice-cuda` `set_trannoise()`.
@@ -115,9 +115,18 @@
 - **Dedicated `pre-master-48` Branch & Automated Physics CI (`bench/test_trannoise.py`)**:
   - Full v1.2.0 port to upstream `pre-master-48` (`patches/ngspice-pre-master-48-cuda-cudss.patch`) + dedicated `pre-master-48` branch defaulting to `NGSPICE_VER=pre-master-48`, verified on Ada, Blackwell (`SM 12.0`), non-CUDA CPU KLU, and GitHub Actions CI.
 
-## Post-1.2 Research Directions (v1.x)
-*Empirical profiling across v0.9–v1.2 falsified several tempting single-GPU ideas on workstation GPUs (`1:64` FP64): moving `BSIM4v5` onto GPU hits an Amdahl ceiling (`12%–13.7%` of SAR runtime, `0%` of OSDI, and slower FP64 throughput than Xeon AVX-512F); `CUDSS_CONFIG_USE_CUDA_GRAPHS` yielded only `1.01×` on dynamic NR loops; and full passive Schur complement destroys sparsity (`lu_nnz` blowup). Post-1.2 work focuses strictly on high-leverage, solver-proven wins:*
-- **Per-Timepoint Active-Device Trannoise RHS Caching + OpenMP Parallelism**: Cache `BSIM4v5`/`BSIM4`/`OSDI` active noise injections per `CKTtime` across NR iterations (matching GPU resistor caching) and OpenMP-parallelize the 32-pole OU step loop for near-zero `1/f` overhead on 10k+ MOSFET chips.
+## Phase 4D — Native GPU `.sp` RF S-Parameter & Noise Figure, Cached Parallel Active Trannoise & Multi-GPU `NgspiceCudaPool` (v1.3.0, Current Release)
+- **Native GPU `.sp` RF S-Parameter & RF Noise Figure (`CUDA_C_64F` Multi-RHS Uniform-Batch)**:
+  - Offloads multi-port `.sp` and `.sp do_noise=1` (`S/Y/Z/Cy/NF/NFmin/Rn/SOpt`) to `cuDSS` Multi-RHS UBatch with VRAM RHS broadcasting, `512 MB` host macro-chunking, automatic 1-step FP64 iterative refinement (`CUDSS_CONFIG_IR_N_STEPS=1` when `UBATCH_SIZE > 1` for exact `VSRC` branch currents), OpenMP `RESnoise` `DOING_SP` reduction (`6.19e-15` parity), and fixes for 3 upstream `span.c` bugs.
+  - **Measured (Ada 1-GPU, `F = 200`)**: 4-port 35.3k 3D PEX `.sp` **`34.3×`** (`259.44 s → 7.57 s`, `max_rel = 1.08e-11`); 2-port 13.8k Active LNA 3D PEX `.sp+NOISE` **`20.6×`** (`29.96 s → 1.45 s`, `max_rel = 3.55e-11`).
+- **Per-Timepoint Cached Parallel Active-Device Trannoise (`BSIM4v5` / `BSIM4` / `OSDI`)**:
+  - Hoisted `TnOuStepCoef`, flat OpenMP instance evaluation + deterministic sequential scatter (`0.000e+00 V` 1T-vs-4T bit-identity across `BSIM4v5`, `BSIM4`, and `OSDI BSIM-CMG`), and per-timepoint active RHS caching slash real-chip **53.8k SKY130 DSM PEX** overhead to **`1.02×` (+2.3%) white (`8.94 s`)**, **`1.06×` (+6.1%) white+$1/f$ (`9.27 s`, `2.93×` faster than v1.2.0)**, and **`1.09×` (+9.4%) 32-pole `10 Hz–5 GHz` (`9.56 s`)** vs. noiseless `8.74 s`, plus **`9.1×` faster** Python `source()` (`41.47 s → 4.57 s`) via `ngbehavior`/`nomodcheck`.
+- **Multi-GPU Zero-Parse `NgspiceCudaPool` & Multi-GPU `scripts/ngspice_cuda_batch.py`**:
+  - Persistent multi-GPU worker pool with pre-`execve` GPU/OpenMP isolation (`OMP_WAIT_POLICY=PASSIVE`), zero-deadlock crash detection, and bounded `imap_unordered` streaming. Scales on **3× Blackwell GPUs** to **`3.46×`** on 60.4k ASAP7 7nm 12-temp PVT (`19.64 s`, `1.64 s/corner`), **`3.03×`** on 35.6k PEX 12-seed white+$1/f$ (`15.03 s`), and **`2.67×`** on 53.8k SKY130 DSM 12-seed white+$1/f$ (`48.91 s`, `4.08 s/seed`), plus `1.30×` intra-GPU overlap on 1× Ada (`7.15 s/seed`).
+
+## Post-1.3 Research Directions (v1.x)
+*Empirical profiling across v0.9–v1.3 falsified several tempting single-GPU ideas on workstation GPUs (`1:64` FP64): moving `BSIM4v5` onto GPU hits an Amdahl ceiling (`12%–13.7%` of SAR runtime, `0%` of OSDI, and slower FP64 throughput than Xeon AVX-512F); `CUDSS_CONFIG_USE_CUDA_GRAPHS` yielded only `1.01×` on dynamic NR loops; and full passive Schur complement destroys sparsity (`lu_nnz` blowup). Post-1.3 work focuses strictly on high-leverage, solver-proven wins:*
 - **OpenVAF / OSDI Wide-SIMD (`AVX-512F` / `AVX2`) Codegen**: Accelerate arbitrary Verilog-A PDKs (`BSIM-CMG`, `PSP`, `HICUM`) on multi-core host CPUs to match `BSIM4v5` SIMD8 efficiency without sacrificing FP64 precision or portability.
 - **Higher-Order Passive Model-Order Reduction (2nd-Order / PRIMA / Realizable RLC Reduction)**: Extend setup-time in-memory condensation to inductive/high-frequency RF and PDN meshes while preserving passivity and DC exactness.
+- **Harmonic Balance / Periodic Steady-State (PSS/PAC/PNOISE) GPU Offload**: Extend the `CUDA_C_64F` complex UBatch infrastructure to multi-tone / large-signal RF periodic analyses for VCOs, mixers, and PLLs.
 - **`cuDSS` Multi-RHS & Future Factorization Advances**: Track upstream `cuDSS` releases for lower per-call refactor launch overhead on medium-fill (`300k–1M` `lu_nnz`) switched-capacitor PEX topologies.

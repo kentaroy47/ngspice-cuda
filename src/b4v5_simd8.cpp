@@ -2627,7 +2627,7 @@ static int eval_chunk_simd8_tpl(B4v5Simd8Chunk * __restrict__ c, CKTcircuit *ckt
         Igb.store(a_Igb); gIgbg.store(a_gIgbg); gIgbd.store(a_gIgbd); gIgbs.store(a_gIgbs); gIgbb.store(a_gIgbb);
     }
 
-    const int tn_on = ngspice_trannoise_enabled();
+    const int tn_on = ngspice_trannoise_enabled() && (ngspice_trannoise_devmask() & 2);
     alignas(64) double a_vgsteff[8], a_vdseff[8], a_abulk[8], a_abulk0[8], a_abovvgst[8], a_nstar[8];
     alignas(64) double a_ueff[8], a_esatl[8], a_idovvds[8], a_rds[8], a_coxeff[8], a_vds_iv[8];
     if (tn_on) {

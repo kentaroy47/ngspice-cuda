@@ -2,6 +2,29 @@
 
 All notable changes to `ngspice-cuda` are documented in this file.
 
+## [1.3.0] — 2026-12-27 (Native GPU `.sp` RF S-Parameter & Noise Figure + Cached Parallel Active Trannoise + Multi-GPU Zero-Parse `NgspiceCudaPool`)
+
+### Added & Improved
+- **Native GPU `.sp` RF S-Parameter & RF Noise Figure (`NF`, `NFmin`, `Rn`, `SOpt`, `Cy`) Multi-RHS Uniform-Batch Solver (`span.c`, `resnoise.c`, `cudss_klu_hook.h`, `cudss_t1_kernels.cu`, `klusmp.c`, `klu.h`/`klu_ext.h`)**:
+  - Generalized `cudss_klu_complex_batch_solve_mrhs()` (`nrhs = M` ports) with VRAM-only `k_broadcast_complex_batch` RHS replication, `512 MB` host macro-chunking, upfront `HYBRID_MEMORY_MODE` -> `chunk_B=1` clamp, `CUDSS_STATUS_NOT_SUPPORTED` -> `chunk_B=1` retry, and automatic 1-step FP64 iterative refinement (`NGSPICE_CUDSS_AC_IR=1` when `chunk_B > 1`) restoring full `~1e-11`–`1e-13` precision on zero-diagonal `VSRC` branch currents across `.sp`, `.ac`, and `.noise`.
+  - Fixed 3 upstream `span.c` bugs (`NInspIter` KLU node-collapsing RHS clearing & `>0` node guards, `irhswoPorts` overwrite typo, `CKTVSRCid` lookup order + `sp_restore_klu_real(ckt)` on all exit paths) and added OpenMP thread-local $M \times M$ `CY` reduction in `resnoise.c` (`DOING_SP`, `6.19e-15` 1T-vs-4T parity).
+  - **Verified Performance & Accuracy (1× Ada, `F = 200` frequencies)**:
+    - **4-port 35.3k-node 3D 6-Layer Coupled RC-PEX `.sp` (`lu_nnz = 6.67M`, 800 solves)**: CPU KLU `259.44 s` → GPU **`7.57 s`** (`6.13 s` solve) = **`34.3×` faster**, `S_1_1..S_4_4` **`max_rel = 1.08e-11`**.
+    - **2-port 13.8k-node Active CMOS LNA + 3D PEX `.sp + RF NOISE` (`lu_nnz = 1.55M`, 400 fwd + 400 adj)**: CPU KLU `29.96 s` → GPU **`1.45 s`** (`0.96 s` solve) = **`20.6×` faster**, `S/Cy/NF/NFmin/Rn/SOpt` **`max_rel = 3.55e-11`**.
+- **Per-Timepoint Cached Parallel Active-Device Trannoise & Hoisted `TnOuStepCoef` (`trannoise_gpu.h`, `b4v5ld.c`, `b4ld.c`, `osdiload.c`, `b4v5_simd8.cpp`)**:
+  - Replaced serial linked-list per-NR-iteration active noise loops with flat OpenMP-parallel instance caches keyed on `(t, t_prev, scale, acc_cnt, gen, seed)`, hoisted per-step OU exponentials (`TnOuStepCoef`), removed redundant per-instance `ou_omega[32]` arrays (42% smaller struct), and preserved deterministic sequential scatter guaranteeing **`0.000e+00 V` bit-identity** across `OMP_NUM_THREADS` on `BSIM4v5`, `BSIM4`, and `OSDI BSIM-CMG`.
+  - Narrowed `b4v5_simd8.cpp` `tn_on` gating to active MOS noise (`devmask & 2`) so resistor-only noise pays zero active-noise writeback cost.
+  - **Real-Chip SKY130 DSM 53.8k PEX (`134,942` R + `148,901` C + `3,646` `BSIM4v5`, 10 ns, `tmax=20 ps`, 1× Ada `moderate`)**: Noiseless `8.74 s` → White **`8.94 s` (`1.02×` / +2.3% overhead)**, White+$1/f$ (`1 MHz–5 GHz`) **`9.27 s` (`1.06×` / +6.1% overhead, `2.93×` faster than v1.2.0 `27.17 s`)**, Wide-band 32-pole (`10 Hz–5 GHz`) **`9.56 s` (`1.09×` / +9.4% overhead)**.
+- **Multi-GPU Zero-Parse Pool (`NgspiceCudaPool`), `NgspiceCudaSession` Fast PDK Init & Multi-GPU `ngspice_cuda_batch.py` (`python/pyngspice_cuda.py`, `scripts/ngspice_cuda_batch.py`, `bench/test_v13.py`)**:
+  - Added `NgspiceCudaSession` `ngbehavior`, `nomodcheck`, `init_cmds`, `load_local_spiceinit`, and `sim.sp()` (slashing 53.8k SKY130 DSM Python `source()` time **`9.1×`**, `41.47 s → 4.57 s`).
+  - Added `NgspiceCudaPool` & `NgspiceTaskResult` with pre-`execve` `CUDA_VISIBLE_DEVICES`/`OMP_NUM_THREADS`/`OMP_WAIT_POLICY=PASSIVE` isolation, `KMP_INIT_AT_FORK=FALSE` safety for MKL/Conda NumPy, `<stdin>`/notebook spawn compatibility, bounded-in-flight `imap_unordered` with clean early-break drain, per-worker environment restoration, and `multiprocessing.connection.wait` zero-deadlock crash detection.
+  - Extended `scripts/ngspice_cuda_batch.py` with `--gpus`, `--workers-per-gpu`, `--cpu`, `--repeat`, and `--trannoise*` dynamic queue scheduling respecting parent `CUDA_VISIBLE_DEVICES` sandboxes.
+  - **Measured Multi-GPU Scaling (3× RTX PRO 6000 Blackwell Max-Q, 16-vCPU host, `moderate`)**:
+    - **SKY130 DSM 53.8k (12-seed White+$1/f$)**: 1 GPU `130.73 s` (`10.89 s/seed`) → 2 GPUs `84.43 s` (`1.55×`) → 3 GPUs (`wpg=1`) `63.49 s` (`2.06×`) → **3 GPUs (`wpg=2`) `48.91 s` (`4.08 s/seed`, `2.67×`, `6.66×` faster than v1.2.0)**; Ada 1-GPU 6-seed `wpg=2`: **`42.88 s` (`7.15 s/seed`, `1.30×`)**.
+    - **PDK-Free 35.6k PEX (12-seed White+$1/f$)**: 1 GPU `45.50 s` → 2 GPUs `28.67 s` (`1.59×`) → 3 GPUs (`wpg=1`) `19.51 s` (`2.33×`) → **3 GPUs (`wpg=2`) `15.03 s` (`3.03×`, `1.25 s/seed`)**.
+    - **ASAP7 7nm FinFET OSDI `xlarge` (60.4k, 12-temp PVT)**: 1 GPU `68.00 s` → 2 GPUs `36.95 s` (`1.84×`) → 3 GPUs (`wpg=1`) `25.14 s` (`2.70×`) → **3 GPUs (`wpg=2`) `19.64 s` (`3.46×`, `1.64 s/corner`)**.
+  - Added automated `bench/test_v13.py` suite wired into GitHub Actions CI & `Dockerfile`, ported 100% cleanly to `patches/ngspice-pre-master-48-cuda-cudss.patch` & `pre-master-48` branch, and verified across all 4 platforms (Ada, Blackwell 3-GPU, non-CUDA CPU KLU, and `pre-master-48` Ada GPU).
+
 ## [1.2.0] — 2026-12-27 (Native Automatic GPU/CPU Transient Noise + cuDSS Hybrid Memory + `pre-master-48` Branch)
 
 ### Added & Improved

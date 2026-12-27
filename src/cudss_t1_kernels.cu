@@ -1359,6 +1359,18 @@ __global__ void k_build_complex_affine_batch(
     d_Y[out_idx + 1] = d_A0[in_idx + 1] + w * d_D[in_idx + 1];
 }
 
+/* v1.3.0: Broadcast slot 0 ([n x nrhs] complex = stride_dbl doubles) into slots 1..B-1 in VRAM */
+__global__ void k_broadcast_complex_batch(
+    double * __restrict__ d_buf,
+    size_t stride_dbl,
+    int B)
+{
+    size_t idx = (size_t) blockIdx.x * (size_t) blockDim.x + (size_t) threadIdx.x;
+    int k = (int) blockIdx.y + 1;
+    if (idx >= stride_dbl || k >= B) return;
+    d_buf[(size_t) k * stride_dbl + idx] = d_buf[idx];
+}
+
 extern "C" {
 
 int cudss_t1_preassemble_linear_gpu(
@@ -1837,6 +1849,20 @@ int cudss_t1_build_complex_affine_batch_gpu(
     const unsigned int block = 256;
     dim3 grid((unsigned int) ((nz + (int) block - 1) / (int) block), (unsigned int) B, 1);
     k_build_complex_affine_batch<<<grid, block, 0, stream>>>(d_A0, d_D, d_omega, d_Y, nz, B);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 1;
+}
+
+int cudss_t1_broadcast_complex_batch_gpu(
+    double *d_buf,
+    size_t stride_dbl,
+    int B,
+    cudaStream_t stream)
+{
+    if (!d_buf || stride_dbl == 0 || B <= 1) return 0;
+    const unsigned int block = 256;
+    unsigned int gx = (unsigned int) ((stride_dbl + (size_t) block - 1ULL) / (size_t) block);
+    dim3 grid(gx, (unsigned int) (B - 1), 1);
+    k_broadcast_complex_batch<<<grid, block, 0, stream>>>(d_buf, stride_dbl, B);
     return (cudaGetLastError() == cudaSuccess) ? 0 : 1;
 }
 

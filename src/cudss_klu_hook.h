@@ -312,6 +312,12 @@ extern int cudss_t1_build_complex_affine_batch_gpu(
     int B,
     cudaStream_t stream);
 
+extern int cudss_t1_broadcast_complex_batch_gpu(
+    double *d_buf,
+    size_t stride_dbl,
+    int B,
+    cudaStream_t stream);
+
 typedef struct sCudssKluCtx {
     int enabled;
     int analyzed;
@@ -4209,9 +4215,11 @@ static int cudss_klu_complex_batch_available_impl(KLUmatrix *km)
     return 1;
 }
 
-static int cudss_klu_complex_batch_solve_impl(
+static int cudss_klu_complex_batch_solve_mrhs_impl(
     KLUmatrix *km,
     int F,
+    int nrhs,
+    const char *tag,
     const double *omega_list,
     int affine,
     const double *h_A0,
@@ -4226,7 +4234,7 @@ static int cudss_klu_complex_batch_solve_impl(
     double *out_decomp_s,
     double *out_solve_s)
 {
-    if (!cudss_klu_complex_batch_available_impl(km) || F <= 0 || !omega_list || !h_b_in || !h_x_out)
+    if (!cudss_klu_complex_batch_available_impl(km) || F <= 0 || nrhs <= 0 || !omega_list || !h_b_in || !h_x_out)
         return -1;
     if (affine && (!h_A0 || !h_D)) return -1;
     if (!affine && !h_Y_batch) return -1;
@@ -4234,6 +4242,7 @@ static int cudss_klu_complex_batch_solve_impl(
 
     const int n  = (int) km->KLUmatrixN;
     const int nz = (int) km->KLUmatrixNZ;
+    const size_t rhs_stride = (size_t) n * (size_t) nrhs * 2ULL;
     const int verbose = cudss_env_int("NGSPICE_CUDSS_VERBOSE", 1);
 
     /* Ensure any pending async work on g_cudss_stream has finished */
@@ -4244,7 +4253,8 @@ static int cudss_klu_complex_batch_solve_impl(
     cudaMemGetInfo(&free_mem, &total_mem);
     int64_t est_lu = (km->CUDSSluNnz > 0) ? km->CUDSSluNnz : ((int64_t) nz * 15);
     if (est_lu < (int64_t) nz * 4) est_lu = (int64_t) nz * 4;
-    size_t per_freq_bytes = 16ULL * ((size_t) est_lu * 3ULL + (size_t) nz + (size_t) n * 6ULL);
+    size_t per_freq_bytes = 16ULL * ((size_t) est_lu * 3ULL + (size_t) nz +
+                                     (size_t) n * ((size_t) nrhs * (want_adj ? 4ULL : 2ULL) + 4ULL));
     if (per_freq_bytes < 1024ULL * 1024ULL) per_freq_bytes = 1024ULL * 1024ULL;
     size_t budget = (size_t) (0.55 * (double) free_mem);
     int max_b_vram = (int) (budget / per_freq_bytes);
@@ -4255,14 +4265,21 @@ static int cudss_klu_complex_batch_solve_impl(
     if (user_b > 0) {
         chunk_B = (user_b < F) ? user_b : F;
     }
+    /* cuDSS Hybrid Memory Mode does not support UBATCH_SIZE > 1; clamp upfront so VRAM-tight
+     * sweeps never burn retry attempts allocating multi-frequency buffers. */
+    if (cudss_env_int("NGSPICE_CUDSS_HYBRID_MEM", 0) > 0) {
+        chunk_B = 1;
+    }
+    /* Keep chunk_B well within CUDA maxGridSize[1] (65535) for 2D affine/broadcast kernels */
+    if (chunk_B > 16384) chunk_B = 16384;
     if (chunk_B < 1) chunk_B = 1;
 
     int ret = -1;
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
         int *d_Ap = NULL, *d_Ai = NULL;
         double *d_A0 = NULL, *d_D = NULL, *d_omega = NULL;
         double *d_Y = NULL, *d_b = NULL, *d_x = NULL, *d_e = NULL, *d_z = NULL;
-        double *h_omega_chunk = NULL, *h_b_chunk = NULL, *h_e_chunk = NULL;
+        double *h_omega_chunk = NULL, *h_b_chunk = NULL;
         double *h_x_pin = NULL, *h_z_pin = NULL;
         cudssConfig_t cfg = NULL;
         cudssData_t data = NULL;
@@ -4272,18 +4289,19 @@ static int cudss_klu_complex_batch_solve_impl(
         int64_t lu_nnz = 0;
         int n_chunks = (F + chunk_B - 1) / chunk_B;
         int alloc_failed = 0;
+        int unsupported_ubatch = 0;
 
         if (cudaMalloc((void **) &d_Ap, (size_t) (n + 1) * sizeof(int)) != cudaSuccess ||
             cudaMalloc((void **) &d_Ai, (size_t) nz * sizeof(int)) != cudaSuccess ||
             cudaMalloc((void **) &d_Y, (size_t) chunk_B * (size_t) nz * 2ULL * sizeof(double)) != cudaSuccess ||
-            cudaMalloc((void **) &d_b, (size_t) chunk_B * (size_t) n * 2ULL * sizeof(double)) != cudaSuccess ||
-            cudaMalloc((void **) &d_x, (size_t) chunk_B * (size_t) n * 2ULL * sizeof(double)) != cudaSuccess) {
+            cudaMalloc((void **) &d_b, (size_t) chunk_B * rhs_stride * sizeof(double)) != cudaSuccess ||
+            cudaMalloc((void **) &d_x, (size_t) chunk_B * rhs_stride * sizeof(double)) != cudaSuccess) {
             alloc_failed = 1;
             goto cleanup_attempt;
         }
         if (want_adj) {
-            if (cudaMalloc((void **) &d_e, (size_t) chunk_B * (size_t) n * 2ULL * sizeof(double)) != cudaSuccess ||
-                cudaMalloc((void **) &d_z, (size_t) chunk_B * (size_t) n * 2ULL * sizeof(double)) != cudaSuccess) {
+            if (cudaMalloc((void **) &d_e, (size_t) chunk_B * rhs_stride * sizeof(double)) != cudaSuccess ||
+                cudaMalloc((void **) &d_z, (size_t) chunk_B * rhs_stride * sizeof(double)) != cudaSuccess) {
                 alloc_failed = 1;
                 goto cleanup_attempt;
             }
@@ -4303,28 +4321,26 @@ static int cudss_klu_complex_batch_solve_impl(
         if (cudaMemcpyAsync(d_Ap, km->KLUmatrixAp, (size_t) (n + 1) * sizeof(int), cudaMemcpyHostToDevice, g_cudss_stream) != cudaSuccess) goto cleanup_attempt;
         if (cudaMemcpyAsync(d_Ai, km->KLUmatrixAi, (size_t) nz * sizeof(int), cudaMemcpyHostToDevice, g_cudss_stream) != cudaSuccess) goto cleanup_attempt;
 
-        h_b_chunk = (double *) malloc((size_t) chunk_B * (size_t) n * 2ULL * sizeof(double));
-        if (!h_b_chunk) goto cleanup_attempt;
         if (b_const) {
-            for (int k = 0; k < chunk_B; ++k) {
-                memcpy(h_b_chunk + (size_t) k * (size_t) n * 2ULL, h_b_in, (size_t) n * 2ULL * sizeof(double));
-            }
-            if (cudaMemcpyAsync(d_b, h_b_chunk, (size_t) chunk_B * (size_t) n * 2ULL * sizeof(double),
+            /* Upload slot 0 once over PCIe and broadcast to slots 1..chunk_B-1 directly in VRAM */
+            if (cudaMemcpyAsync(d_b, h_b_in, rhs_stride * sizeof(double),
                                 cudaMemcpyHostToDevice, g_cudss_stream) != cudaSuccess) goto cleanup_attempt;
+            if (chunk_B > 1 && cudss_t1_broadcast_complex_batch_gpu(d_b, rhs_stride, chunk_B, g_cudss_stream) != 0)
+                goto cleanup_attempt;
+        } else {
+            h_b_chunk = (double *) malloc((size_t) chunk_B * rhs_stride * sizeof(double));
+            if (!h_b_chunk) goto cleanup_attempt;
         }
         if (want_adj) {
-            h_e_chunk = (double *) malloc((size_t) chunk_B * (size_t) n * 2ULL * sizeof(double));
-            if (!h_e_chunk) goto cleanup_attempt;
-            for (int k = 0; k < chunk_B; ++k) {
-                memcpy(h_e_chunk + (size_t) k * (size_t) n * 2ULL, h_e_adj, (size_t) n * 2ULL * sizeof(double));
-            }
-            if (cudaMemcpyAsync(d_e, h_e_chunk, (size_t) chunk_B * (size_t) n * 2ULL * sizeof(double),
+            if (cudaMemcpyAsync(d_e, h_e_adj, rhs_stride * sizeof(double),
                                 cudaMemcpyHostToDevice, g_cudss_stream) != cudaSuccess) goto cleanup_attempt;
+            if (chunk_B > 1 && cudss_t1_broadcast_complex_batch_gpu(d_e, rhs_stride, chunk_B, g_cudss_stream) != 0)
+                goto cleanup_attempt;
         }
         /* Optional pinned staging buffer for fast multi-chunk D2H transfers */
-        (void) cudaMallocHost((void **) &h_x_pin, (size_t) chunk_B * (size_t) n * 2ULL * sizeof(double));
+        (void) cudaMallocHost((void **) &h_x_pin, (size_t) chunk_B * rhs_stride * sizeof(double));
         if (want_adj) {
-            (void) cudaMallocHost((void **) &h_z_pin, (size_t) chunk_B * (size_t) n * 2ULL * sizeof(double));
+            (void) cudaMallocHost((void **) &h_z_pin, (size_t) chunk_B * rhs_stride * sizeof(double));
         }
 
         if (cudssConfigCreate(&cfg) != CUDSS_STATUS_SUCCESS) goto cleanup_attempt;
@@ -4352,7 +4368,7 @@ static int cudss_klu_complex_batch_solve_impl(
                 }
             }
 
-            /* Do NOT clamp low-frequency capacitive pivots to 1e-15 by default in .ac/.noise
+            /* Do NOT clamp low-frequency capacitive pivots to 1e-15 by default in .ac/.noise/.sp
              * (opt-in via NGSPICE_CUDSS_AC_STATIC_EPS=1 only). */
             if (cudss_env_int("NGSPICE_CUDSS_AC_STATIC_EPS", 0)) {
                 cudssPivotEpsilonAlg_t ealg = CUDSS_PIVOT_EPSILON_ALG_STATIC;
@@ -4375,6 +4391,14 @@ static int cudss_klu_complex_batch_solve_impl(
             if (chunk_B > 1) {
                 cudssConfigSet(cfg, CUDSS_CONFIG_UBATCH_SIZE, &chunk_B, sizeof(chunk_B));
             }
+            /* Under UBATCH_SIZE > 1, cuDSS does not run MC64 matching, so zero-diagonal VSRC
+             * branch rows use static pivot perturbation (~1e-13) which loses precision on
+             * branch currents (S-parameters & RF noise). 1 step of FP64 iterative refinement
+             * recovers full machine precision (~1e-10..1e-12) at full UBatch speed. */
+            int ac_ir = cudss_env_int("NGSPICE_CUDSS_AC_IR", (chunk_B > 1) ? 1 : 0);
+            if (ac_ir > 0) {
+                cudssConfigSet(cfg, CUDSS_CONFIG_IR_N_STEPS, &ac_ir, sizeof(ac_ir));
+            }
         }
 
         if (cudssMatrixCreateCsr(&matA, (int64_t) n, (int64_t) n, (int64_t) nz,
@@ -4382,14 +4406,14 @@ static int cudss_klu_complex_batch_solve_impl(
                                  CUDA_R_32I, CUDA_R_32I, CUDA_C_64F,
                                  CUDSS_MTYPE_GENERAL, CUDSS_MVIEW_FULL, CUDSS_BASE_ZERO) != CUDSS_STATUS_SUCCESS)
             goto cleanup_attempt;
-        if (cudssMatrixCreateDn(&matB, (int64_t) n, 1, (int64_t) n, d_b, CUDA_C_64F, CUDSS_LAYOUT_COL_MAJOR) != CUDSS_STATUS_SUCCESS)
+        if (cudssMatrixCreateDn(&matB, (int64_t) n, (int64_t) nrhs, (int64_t) n, d_b, CUDA_C_64F, CUDSS_LAYOUT_COL_MAJOR) != CUDSS_STATUS_SUCCESS)
             goto cleanup_attempt;
-        if (cudssMatrixCreateDn(&matX, (int64_t) n, 1, (int64_t) n, d_x, CUDA_C_64F, CUDSS_LAYOUT_COL_MAJOR) != CUDSS_STATUS_SUCCESS)
+        if (cudssMatrixCreateDn(&matX, (int64_t) n, (int64_t) nrhs, (int64_t) n, d_x, CUDA_C_64F, CUDSS_LAYOUT_COL_MAJOR) != CUDSS_STATUS_SUCCESS)
             goto cleanup_attempt;
         if (want_adj) {
-            if (cudssMatrixCreateDn(&matE, (int64_t) n, 1, (int64_t) n, d_e, CUDA_C_64F, CUDSS_LAYOUT_COL_MAJOR) != CUDSS_STATUS_SUCCESS)
+            if (cudssMatrixCreateDn(&matE, (int64_t) n, (int64_t) nrhs, (int64_t) n, d_e, CUDA_C_64F, CUDSS_LAYOUT_COL_MAJOR) != CUDSS_STATUS_SUCCESS)
                 goto cleanup_attempt;
-            if (cudssMatrixCreateDn(&matZ, (int64_t) n, 1, (int64_t) n, d_z, CUDA_C_64F, CUDSS_LAYOUT_COL_MAJOR) != CUDSS_STATUS_SUCCESS)
+            if (cudssMatrixCreateDn(&matZ, (int64_t) n, (int64_t) nrhs, (int64_t) n, d_z, CUDA_C_64F, CUDSS_LAYOUT_COL_MAJOR) != CUDSS_STATUS_SUCCESS)
                 goto cleanup_attempt;
         }
 
@@ -4423,14 +4447,14 @@ static int cudss_klu_complex_batch_solve_impl(
                 }
             }
             if (!b_const) {
-                memcpy(h_b_chunk, h_b_in + (size_t) off * (size_t) n * 2ULL,
-                       (size_t) rem * (size_t) n * 2ULL * sizeof(double));
+                memcpy(h_b_chunk, h_b_in + (size_t) off * rhs_stride,
+                       (size_t) rem * rhs_stride * sizeof(double));
                 for (int k = rem; k < chunk_B; ++k) {
-                    memcpy(h_b_chunk + (size_t) k * (size_t) n * 2ULL,
-                           h_b_chunk + (size_t) (rem - 1) * (size_t) n * 2ULL,
-                           (size_t) n * 2ULL * sizeof(double));
+                    memcpy(h_b_chunk + (size_t) k * rhs_stride,
+                           h_b_chunk + (size_t) (rem - 1) * rhs_stride,
+                           rhs_stride * sizeof(double));
                 }
-                if (cudaMemcpyAsync(d_b, h_b_chunk, (size_t) chunk_B * (size_t) n * 2ULL * sizeof(double),
+                if (cudaMemcpyAsync(d_b, h_b_chunk, (size_t) chunk_B * rhs_stride * sizeof(double),
                                     cudaMemcpyHostToDevice, g_cudss_stream) != cudaSuccess) goto cleanup_attempt;
             }
 
@@ -4446,6 +4470,7 @@ static int cudss_klu_complex_batch_solve_impl(
                 }
                 cudaEventRecord(ev1, g_cudss_stream);
                 if (st_a == CUDSS_STATUS_ALLOC_FAILED) { alloc_failed = 1; goto cleanup_attempt; }
+                if (st_a == CUDSS_STATUS_NOT_SUPPORTED && chunk_B > 1) { unsupported_ubatch = 1; goto cleanup_attempt; }
                 if (st_a != CUDSS_STATUS_SUCCESS) goto cleanup_attempt;
                 cudaStreamSynchronize(g_cudss_stream);
                 float dt_a = 0.0f;
@@ -4473,27 +4498,30 @@ static int cudss_klu_complex_batch_solve_impl(
                 cudssStatus_t st_f = cudssExecute(g_cudss_handle, fphase, cfg, data, matA, matX, matB);
                 cudaEventRecord(ev2, g_cudss_stream);
                 if (st_f == CUDSS_STATUS_ALLOC_FAILED) { alloc_failed = 1; goto cleanup_attempt; }
+                if (st_f == CUDSS_STATUS_NOT_SUPPORTED && chunk_B > 1) { unsupported_ubatch = 1; goto cleanup_attempt; }
                 if (st_f != CUDSS_STATUS_SUCCESS) {
                     if (used_refac && fac_try == 0) { used_refac = 0; continue; }
                     goto cleanup_attempt;
                 }
 
-                /* Forward AC solve: Y * x = b  <=>  (Y^T)^T * x = b -> SOLVE_MODE_TRANSPOSE */
+                /* Forward AC/SP solve: Y * X = B  <=>  (Y^T)^T * X = B -> SOLVE_MODE_TRANSPOSE */
                 cudssSolveMode_t mode_fwd = CUDSS_SOLVE_MODE_TRANSPOSE;
                 if (cudssConfigSet(cfg, CUDSS_CONFIG_SOLVE_MODE, &mode_fwd, sizeof(mode_fwd)) != CUDSS_STATUS_SUCCESS)
                     goto cleanup_attempt;
                 cudssStatus_t st_s = cudssExecute(g_cudss_handle, CUDSS_PHASE_SOLVE, cfg, data, matA, matX, matB);
+                if (st_s == CUDSS_STATUS_NOT_SUPPORTED && chunk_B > 1) { unsupported_ubatch = 1; goto cleanup_attempt; }
                 if (st_s != CUDSS_STATUS_SUCCESS) {
                     if (used_refac && fac_try == 0) { used_refac = 0; continue; }
                     goto cleanup_attempt;
                 }
 
-                /* Optional Adjoint .noise solve: Y^T * z = e -> SOLVE_MODE_NORMAL (unconjugated!) */
+                /* Optional Adjoint .noise / .sp noise solve: Y^T * Z = E -> SOLVE_MODE_NORMAL (unconjugated!) */
                 if (want_adj) {
                     cudssSolveMode_t mode_adj = CUDSS_SOLVE_MODE_NORMAL;
                     if (cudssConfigSet(cfg, CUDSS_CONFIG_SOLVE_MODE, &mode_adj, sizeof(mode_adj)) != CUDSS_STATUS_SUCCESS)
                         goto cleanup_attempt;
                     cudssStatus_t st_z = cudssExecute(g_cudss_handle, CUDSS_PHASE_SOLVE, cfg, data, matA, matZ, matE);
+                    if (st_z == CUDSS_STATUS_NOT_SUPPORTED && chunk_B > 1) { unsupported_ubatch = 1; goto cleanup_attempt; }
                     if (st_z != CUDSS_STATUS_SUCCESS) {
                         if (used_refac && fac_try == 0) { used_refac = 0; continue; }
                         goto cleanup_attempt;
@@ -4501,13 +4529,14 @@ static int cudss_klu_complex_batch_solve_impl(
                 }
                 cudaEventRecord(ev3, g_cudss_stream);
 
-                double *dst_x = h_x_pin ? h_x_pin : (h_x_out + (size_t) off * (size_t) n * 2ULL);
-                if (cudaMemcpyAsync(dst_x, d_x, (size_t) rem * (size_t) n * 2ULL * sizeof(double),
+                const size_t n_dbl = (size_t) rem * rhs_stride;
+                double *dst_x = h_x_pin ? h_x_pin : (h_x_out + (size_t) off * rhs_stride);
+                if (cudaMemcpyAsync(dst_x, d_x, n_dbl * sizeof(double),
                                     cudaMemcpyDeviceToHost, g_cudss_stream) != cudaSuccess) goto cleanup_attempt;
                 double *dst_z = NULL;
                 if (want_adj) {
-                    dst_z = h_z_pin ? h_z_pin : (h_z_out + (size_t) off * (size_t) n * 2ULL);
-                    if (cudaMemcpyAsync(dst_z, d_z, (size_t) rem * (size_t) n * 2ULL * sizeof(double),
+                    dst_z = h_z_pin ? h_z_pin : (h_z_out + (size_t) off * rhs_stride);
+                    if (cudaMemcpyAsync(dst_z, d_z, n_dbl * sizeof(double),
                                         cudaMemcpyDeviceToHost, g_cudss_stream) != cudaSuccess) goto cleanup_attempt;
                 }
                 if (cudaStreamSynchronize(g_cudss_stream) != cudaSuccess) goto cleanup_attempt;
@@ -4516,7 +4545,6 @@ static int cudss_klu_complex_batch_solve_impl(
                 size_t sw_i = 0;
                 (void) cudssDataGet(g_cudss_handle, data, CUDSS_DATA_INFO, &info, sizeof(info), &sw_i);
 
-                const size_t n_dbl = (size_t) rem * (size_t) n * 2ULL;
                 int all_fin = (info == 0) ? 1 : 0;
                 if (all_fin) {
                     for (size_t i = 0; i < n_dbl; ++i) {
@@ -4533,8 +4561,8 @@ static int cudss_klu_complex_batch_solve_impl(
                     goto cleanup_attempt;
                 }
 
-                if (h_x_pin) memcpy(h_x_out + (size_t) off * (size_t) n * 2ULL, h_x_pin, n_dbl * sizeof(double));
-                if (want_adj && h_z_pin) memcpy(h_z_out + (size_t) off * (size_t) n * 2ULL, h_z_pin, n_dbl * sizeof(double));
+                if (h_x_pin) memcpy(h_x_out + (size_t) off * rhs_stride, h_x_pin, n_dbl * sizeof(double));
+                if (want_adj && h_z_pin) memcpy(h_z_out + (size_t) off * rhs_stride, h_z_pin, n_dbl * sizeof(double));
 
                 float dt_f = 0.0f, dt_s = 0.0f;
                 cudaEventElapsedTime(&dt_f, ev1, ev2);
@@ -4546,12 +4574,20 @@ static int cudss_klu_complex_batch_solve_impl(
         }
 
         if (verbose) {
-            fprintf(stderr,
-                    "[ngspice-cuDSS %s UBatch] N=%d, nnz=%d, lu_nnz=%lld | F=%d (chunk_B=%d, chunks=%d, affine=%d) | ana=%.1fms fac=%.1fms slv=%.1fms total=%.1fms\n",
-                    want_adj ? "NOISE" : "AC",
-                    n, nz, (long long) lu_nnz, F, chunk_B, n_chunks, affine,
-                    (double) ms_ana, (double) ms_fac, (double) ms_slv,
-                    (double) (ms_ana + ms_fac + ms_slv));
+            const char *lbl = (tag && tag[0]) ? tag : (want_adj ? "NOISE" : "AC");
+            if (nrhs > 1) {
+                fprintf(stderr,
+                        "[ngspice-cuDSS %s UBatch] N=%d, nnz=%d, lu_nnz=%lld | F=%d, nrhs=%d (chunk_B=%d, chunks=%d, affine=%d) | ana=%.1fms fac=%.1fms slv=%.1fms total=%.1fms\n",
+                        lbl, n, nz, (long long) lu_nnz, F, nrhs, chunk_B, n_chunks, affine,
+                        (double) ms_ana, (double) ms_fac, (double) ms_slv,
+                        (double) (ms_ana + ms_fac + ms_slv));
+            } else {
+                fprintf(stderr,
+                        "[ngspice-cuDSS %s UBatch] N=%d, nnz=%d, lu_nnz=%lld | F=%d (chunk_B=%d, chunks=%d, affine=%d) | ana=%.1fms fac=%.1fms slv=%.1fms total=%.1fms\n",
+                        lbl, n, nz, (long long) lu_nnz, F, chunk_B, n_chunks, affine,
+                        (double) ms_ana, (double) ms_fac, (double) ms_slv,
+                        (double) (ms_ana + ms_fac + ms_slv));
+            }
         }
         if (out_decomp_s) *out_decomp_s = (double) (ms_ana + ms_fac) * 1.0e-3;
         if (out_solve_s)  *out_solve_s  = (double) ms_slv * 1.0e-3;
@@ -4581,17 +4617,21 @@ cleanup_attempt:
         if (d_Ap) cudaFree(d_Ap);
         if (h_z_pin) cudaFreeHost(h_z_pin);
         if (h_x_pin) cudaFreeHost(h_x_pin);
-        free(h_e_chunk);
         free(h_b_chunk);
         free(h_omega_chunk);
 
         if (ret == 0) break;
+        if (unsupported_ubatch && chunk_B > 1) {
+            chunk_B = 1;
+            continue;
+        }
         if (alloc_failed && chunk_B > 1) {
             cudaGetLastError(); /* clear sticky OOM status before shrinking */
             int next_b = chunk_B / 2;
             if (lu_nnz > 0) {
                 cudaMemGetInfo(&free_mem, &total_mem);
-                size_t exact_pf = 16ULL * ((size_t) lu_nnz * 3ULL + (size_t) nz + (size_t) n * 6ULL);
+                size_t exact_pf = 16ULL * ((size_t) lu_nnz * 3ULL + (size_t) nz +
+                                           (size_t) n * ((size_t) nrhs * (want_adj ? 4ULL : 2ULL) + 4ULL));
                 if (exact_pf > 0) {
                     int est_b = (int) ((size_t) (0.50 * (double) free_mem) / exact_pf);
                     if (est_b >= 1 && est_b < next_b) next_b = est_b;
@@ -4604,6 +4644,30 @@ cleanup_attempt:
         break;
     }
     return ret;
+}
+
+static int cudss_klu_complex_batch_solve_impl(
+    KLUmatrix *km,
+    int F,
+    const double *omega_list,
+    int affine,
+    const double *h_A0,
+    const double *h_D,
+    const double *h_Y_batch,
+    int b_const,
+    const double *h_b_in,
+    int want_adj,
+    const double *h_e_adj,
+    double *h_x_out,
+    double *h_z_out,
+    double *out_decomp_s,
+    double *out_solve_s)
+{
+    return cudss_klu_complex_batch_solve_mrhs_impl(
+        km, F, 1, want_adj ? "NOISE" : "AC",
+        omega_list, affine, h_A0, h_D, h_Y_batch,
+        b_const, h_b_in, want_adj, h_e_adj,
+        h_x_out, h_z_out, out_decomp_s, out_solve_s);
 }
 
 #endif /* NGSPICE_CUDSS */

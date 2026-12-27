@@ -60,6 +60,12 @@ jobs:
           NGSPICE_LIB="$GITHUB_WORKSPACE/ci_inst/lib/libngspice.so" \
           MODE=cpu python3 ./bench/test_trannoise.py
 
+      - name: Run v1.3.0 .sp RF + parallel trannoise + NgspiceCudaPool suite (MODE=cpu)
+        run: |
+          NGSPICE_BIN="$GITHUB_WORKSPACE/ci_inst/bin/ngspice" \
+          NGSPICE_LIB="$GITHUB_WORKSPACE/ci_inst/lib/libngspice.so" \
+          MODE=cpu python3 ./bench/test_v13.py
+
   cuda-cross-compile:
     name: CUDA + cuDSS Cross-Compile (CLI + libngspice.so + wheel, x86-64-v3)
     runs-on: ubuntu-24.04
@@ -117,6 +123,7 @@ jobs:
           NGSPICE_CUDSS=0 ./install/bin/ngspice --version
           NGSPICE_LIB="$PWD/install/lib/libngspice.so" MODE=cpu .venv_ci/bin/python ./bench/test_pyngspice.py
           NGSPICE_LIB="$PWD/install/lib/libngspice.so" MODE=cpu .venv_ci/bin/python ./bench/test_trannoise.py
+          NGSPICE_BIN="$PWD/install/bin/ngspice" NGSPICE_LIB="$PWD/install/lib/libngspice.so" MODE=cpu .venv_ci/bin/python ./bench/test_v13.py
           echo "CUDA CLI + libngspice.so cross-compile & runtime load verification PASSED!"
 
   pre-master-48-and-upstream-prs:
